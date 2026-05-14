@@ -12,6 +12,10 @@ die() {
   exit 1
 }
 
+bundle_identifier() {
+  defaults read "${APP_PATH}/Contents/Info" CFBundleIdentifier 2>/dev/null || true
+}
+
 case "${TYPEWHISPER_FLAVOR:-}" in
   "" | dev | prod) ;;
   *) die "TYPEWHISPER_FLAVOR must be 'dev' or 'prod'." ;;
@@ -32,6 +36,8 @@ fi
 if [[ -n "${TYPEWHISPER_FLAVOR:-}" ]]; then
   FLAVOR="${TYPEWHISPER_FLAVOR}"
 elif [[ "$(basename "${APP_PATH}")" == *Dev* ]]; then
+  FLAVOR="dev"
+elif [[ "$(bundle_identifier)" == *.dev ]]; then
   FLAVOR="dev"
 else
   FLAVOR="prod"
