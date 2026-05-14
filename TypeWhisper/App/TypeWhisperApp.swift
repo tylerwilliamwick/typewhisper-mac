@@ -424,7 +424,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             setupWizardCompleted: UserDefaults.standard.bool(forKey: UserDefaultsKeys.setupWizardCompleted)
         )
         if permissionRecoveryAction.shouldShowRecoveryUI {
-            HomeViewModel.shared.showSetupWizard = true
+            HomeViewModel.shared.showSetupWizardForPermissionRecovery()
             NSApp.setActivationPolicy(.regular)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 self.openSettingsWindow()

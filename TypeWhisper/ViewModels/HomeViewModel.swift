@@ -53,12 +53,16 @@ final class HomeViewModel: ObservableObject {
     @Published var navigateToHistory = false
     @Published var hasAnyTranscriptions = false
     @Published var showSetupWizard: Bool {
-        didSet { UserDefaults.standard.set(!showSetupWizard, forKey: UserDefaultsKeys.setupWizardCompleted) }
+        didSet {
+            guard !suppressSetupWizardCompletionWrite else { return }
+            UserDefaults.standard.set(!showSetupWizard, forKey: UserDefaultsKeys.setupWizardCompleted)
+        }
     }
 
     private let historyService: HistoryService
     private var cancellables = Set<AnyCancellable>()
     private var refreshWorkItem: DispatchWorkItem?
+    private var suppressSetupWizardCompletionWrite = false
 
     init(historyService: HistoryService) {
         self.historyService = historyService
@@ -215,6 +219,12 @@ final class HomeViewModel: ObservableObject {
 
     func resetSetupWizard() {
         UserDefaults.standard.set(0, forKey: UserDefaultsKeys.setupWizardCurrentStep)
+        showSetupWizard = true
+    }
+
+    func showSetupWizardForPermissionRecovery() {
+        suppressSetupWizardCompletionWrite = true
+        defer { suppressSetupWizardCompletionWrite = false }
         showSetupWizard = true
     }
 }
