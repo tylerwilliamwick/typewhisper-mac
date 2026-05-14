@@ -1,17 +1,58 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_PATH="${TYPEWHISPER_APP_PATH:-/Applications/TypeWhisper.app}"
+# Flavor drives app, preferences, support directory, and CLI discovery defaults.
+# Override any piece with TYPEWHISPER_APP_PATH, TYPEWHISPER_PREF_DOMAIN,
+# TYPEWHISPER_APP_SUPPORT_DIR, or TYPEWHISPER_CLI_DEV_MODE.
+DEFAULT_DEV_APP_PATH="/Applications/TypeWhisper Dev.app"
+DEFAULT_PROD_APP_PATH="/Applications/TypeWhisper.app"
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+case "${TYPEWHISPER_FLAVOR:-}" in
+  "" | dev | prod) ;;
+  *) die "TYPEWHISPER_FLAVOR must be 'dev' or 'prod'." ;;
+esac
+
+if [[ -n "${TYPEWHISPER_APP_PATH:-}" ]]; then
+  APP_PATH="${TYPEWHISPER_APP_PATH}"
+elif [[ "${TYPEWHISPER_FLAVOR:-}" == "dev" ]]; then
+  APP_PATH="${DEFAULT_DEV_APP_PATH}"
+elif [[ "${TYPEWHISPER_FLAVOR:-}" == "prod" ]]; then
+  APP_PATH="${DEFAULT_PROD_APP_PATH}"
+elif [[ -d "${DEFAULT_DEV_APP_PATH}" ]]; then
+  APP_PATH="${DEFAULT_DEV_APP_PATH}"
+else
+  APP_PATH="${DEFAULT_PROD_APP_PATH}"
+fi
+
+if [[ -n "${TYPEWHISPER_FLAVOR:-}" ]]; then
+  FLAVOR="${TYPEWHISPER_FLAVOR}"
+elif [[ "$(basename "${APP_PATH}")" == *Dev* ]]; then
+  FLAVOR="dev"
+else
+  FLAVOR="prod"
+fi
+
 CLI_PATH="${TYPEWHISPER_CLI_PATH:-typewhisper}"
 WORKFLOW_NAME="${TYPEWHISPER_WORKFLOW:-Aggressive Rewrite}"
 ENGINE="${TYPEWHISPER_ENGINE:-parakeet}"
 MODEL="${TYPEWHISPER_MODEL:-parakeet-tdt-0.6b-v3}"
 WORKFLOW_PROVIDER="${TYPEWHISPER_WORKFLOW_PROVIDER:-Gemma 4 (MLX)}"
 WORKFLOW_MODEL="${TYPEWHISPER_WORKFLOW_MODEL:-gemma-4-e2b-it-4bit}"
-PREF_DOMAIN="${TYPEWHISPER_PREF_DOMAIN:-com.typewhisper.mac.dev}"
+if [[ -n "${TYPEWHISPER_PREF_DOMAIN:-}" ]]; then
+  PREF_DOMAIN="${TYPEWHISPER_PREF_DOMAIN}"
+elif [[ "${FLAVOR}" == "dev" ]]; then
+  PREF_DOMAIN="com.typewhisper.mac.dev"
+else
+  PREF_DOMAIN="com.typewhisper.mac"
+fi
 if [[ -n "${TYPEWHISPER_APP_SUPPORT_DIR:-}" ]]; then
   SUPPORT_DIR="${TYPEWHISPER_APP_SUPPORT_DIR}"
-elif [[ "${PREF_DOMAIN}" == *.dev ]]; then
+elif [[ "${FLAVOR}" == "dev" ]]; then
   SUPPORT_DIR="${HOME}/Library/Application Support/TypeWhisper-Dev"
 else
   SUPPORT_DIR="${HOME}/Library/Application Support/TypeWhisper"
@@ -27,11 +68,6 @@ RSS_OUTPUT="${TMP_DIR}/rss.txt"
 LOG_OUTPUT="${TMP_DIR}/typewhisper.log"
 PREF_EXPORTED=0
 PREF_DOMAIN_EXISTED=0
-
-die() {
-  echo "ERROR: $*" >&2
-  exit 1
-}
 
 require_command() {
   command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
@@ -153,11 +189,12 @@ say -o "${AUDIO_AIFF}" --data-format=LEI16@16000 "TypeWhisper smoke test."
 ffmpeg -y -hide_banner -loglevel error -i "${AUDIO_AIFF}" "${AUDIO_WAV}"
 
 CLI_DISCOVERY_ARGS=()
-if [[ "${TYPEWHISPER_CLI_DEV_MODE:-}" == "1" || "${TYPEWHISPER_CLI_DEV_MODE:-}" == "true" ]]; then
-  CLI_DISCOVERY_ARGS=(--dev)
-elif [[ -z "${TYPEWHISPER_CLI_DEV_MODE:-}" && "${PREF_DOMAIN}" == *.dev ]]; then
-  CLI_DISCOVERY_ARGS=(--dev)
-fi
+case "${TYPEWHISPER_CLI_DEV_MODE:-}" in
+  1 | true | yes) CLI_DISCOVERY_ARGS=(--dev) ;;
+  0 | false | no) ;;
+  "") [[ "${FLAVOR}" == "dev" ]] && CLI_DISCOVERY_ARGS=(--dev) ;;
+  *) die "TYPEWHISPER_CLI_DEV_MODE must be 1/true/yes or 0/false/no." ;;
+esac
 
 "${CLI_PATH}" "${CLI_DISCOVERY_ARGS[@]}" --json transcribe "${AUDIO_WAV}" \
   --workflow "${WORKFLOW_NAME}" \
