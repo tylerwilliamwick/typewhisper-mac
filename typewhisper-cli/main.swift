@@ -15,6 +15,9 @@ var task: String?
 var translateTo: String?
 var engineOverride: String?
 var modelOverride: String?
+var workflow: String?
+var workflowProvider: String?
+var workflowModel: String?
 var awaitDownload = false
 
 var argIterator = args.makeIterator()
@@ -78,6 +81,24 @@ while let arg = argIterator.next() {
             exit(1)
         }
         modelOverride = next
+    case "--workflow":
+        guard let next = argIterator.next(), !next.isEmpty else {
+            printError("Error: --workflow requires a value.")
+            exit(1)
+        }
+        workflow = next
+    case "--workflow-provider":
+        guard let next = argIterator.next(), !next.isEmpty else {
+            printError("Error: --workflow-provider requires a value.")
+            exit(1)
+        }
+        workflowProvider = next
+    case "--workflow-model":
+        guard let next = argIterator.next(), !next.isEmpty else {
+            printError("Error: --workflow-model requires a value.")
+            exit(1)
+        }
+        workflowModel = next
     case "--await-download":
         awaitDownload = true
     default:
@@ -138,7 +159,10 @@ do {
             targetLanguage: translateTo,
             engine: engineOverride,
             model: modelOverride,
-            awaitDownload: awaitDownload
+            awaitDownload: awaitDownload,
+            workflow: workflow,
+            workflowProvider: workflowProvider,
+            workflowModel: workflowModel
         )
         print(OutputFormatter.formatTranscription(data, json: jsonOutput))
 
@@ -183,6 +207,9 @@ func printUsage() {
           --translate-to <code>  Target language for translation
           --engine <id>        Override the engine for this request (e.g. groq, qwen3)
           --model <id>         Override the model for this request (e.g. whisper-large-v3-turbo)
+          --workflow <id|name> Apply workflow to transcription text
+          --workflow-provider <id> Override workflow LLM provider for this request
+          --workflow-model <id> Override workflow LLM model for this request
           --await-download     Wait for an engine to restore/download its model instead of failing with 409
 
         Examples:
@@ -193,6 +220,7 @@ func printUsage() {
           typewhisper transcribe recording.wav --model whisper-large-v3-turbo
           typewhisper transcribe recording.wav --engine groq
           typewhisper transcribe recording.wav --engine groq --model whisper-large-v3-turbo
+          typewhisper transcribe recording.wav --engine parakeet --model parakeet-tdt-0.6b-v3 --workflow "Aggressive Rewrite" --await-download --json
           typewhisper transcribe - < audio.wav
           cat audio.wav | typewhisper transcribe -
         """

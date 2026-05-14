@@ -93,7 +93,10 @@ struct CLIClient {
         targetLanguage: String?,
         engine: String? = nil,
         model: String? = nil,
-        awaitDownload: Bool = false
+        awaitDownload: Bool = false,
+        workflow: String? = nil,
+        workflowProvider: String? = nil,
+        workflowModel: String? = nil
     ) async throws -> Data {
         if let fileURL {
             guard FileManager.default.fileExists(atPath: fileURL.path) else {
@@ -107,7 +110,10 @@ struct CLIClient {
                 targetLanguage: targetLanguage,
                 engine: engine,
                 model: model,
-                awaitDownload: awaitDownload
+                awaitDownload: awaitDownload,
+                workflow: workflow,
+                workflowProvider: workflowProvider,
+                workflowModel: workflowModel
             )
         }
 
@@ -145,6 +151,15 @@ struct CLIClient {
         if let model {
             body.appendFormField("model", value: model, boundary: boundary)
         }
+        if let workflow {
+            body.appendFormField("workflow", value: workflow, boundary: boundary)
+        }
+        if let workflowProvider {
+            body.appendFormField("workflow_provider", value: workflowProvider, boundary: boundary)
+        }
+        if let workflowModel {
+            body.appendFormField("workflow_model", value: workflowModel, boundary: boundary)
+        }
 
         body.append("--\(boundary)--\r\n")
 
@@ -172,7 +187,10 @@ struct CLIClient {
         targetLanguage: String?,
         engine: String?,
         model: String?,
-        awaitDownload: Bool
+        awaitDownload: Bool,
+        workflow: String?,
+        workflowProvider: String?,
+        workflowModel: String?
     ) async throws -> Data {
         var payload: [String: Any] = [
             "path": fileURL.path
@@ -194,6 +212,15 @@ struct CLIClient {
         }
         if let model {
             payload["model"] = model
+        }
+        if let workflow {
+            payload["workflow"] = workflow
+        }
+        if let workflowProvider {
+            payload["workflow_provider"] = workflowProvider
+        }
+        if let workflowModel {
+            payload["workflow_model"] = workflowModel
         }
 
         var transcribePath = "/v1/transcribe/local-file"

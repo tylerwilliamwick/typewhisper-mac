@@ -110,6 +110,47 @@ final class CLISupportTests: XCTestCase {
         XCTAssertFalse(String(data: bodyData, encoding: .utf8)?.contains("distinctive-video-bytes") == true)
     }
 
+    func testCLIClientTranscribeLocalFileSerializesWorkflowOptions() async throws {
+        let directory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(directory) }
+        let fileURL = directory.appendingPathComponent("recording.wav")
+        try Data("wav-bytes".utf8).write(to: fileURL)
+
+        let recorder = RequestRecorder()
+        let client = CLIClient(
+            port: 9876,
+            transport: { request in
+                recorder.record(request)
+                let body = #"{"text":"rewritten","source_text":"raw","language":null,"duration":1,"processing_time":0.1,"engine":"mock","model":"tiny","workflow_name":"Aggressive Rewrite"}"#
+                return (Data(body.utf8), Self.httpResponse(url: request.url!, statusCode: 200))
+            }
+        )
+
+        _ = try await client.transcribe(
+            fileURL: fileURL,
+            language: nil,
+            languageHints: [],
+            task: nil,
+            targetLanguage: nil,
+            engine: "parakeet",
+            model: "parakeet-tdt-0.6b-v3",
+            awaitDownload: true,
+            workflow: "Aggressive Rewrite",
+            workflowProvider: "Gemma 4 (MLX)",
+            workflowModel: "gemma-4-e2b-it-4bit"
+        )
+
+        let request = try XCTUnwrap(recorder.recordedRequest)
+        XCTAssertEqual(request.url?.path, "/v1/transcribe/local-file")
+        XCTAssertEqual(request.url?.query, "await_download=1")
+
+        let bodyData = try XCTUnwrap(request.httpBody)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        XCTAssertEqual(body["workflow"] as? String, "Aggressive Rewrite")
+        XCTAssertEqual(body["workflow_provider"] as? String, "Gemma 4 (MLX)")
+        XCTAssertEqual(body["workflow_model"] as? String, "gemma-4-e2b-it-4bit")
+    }
+
     func testCLIClientSendsBearerTokenWhenConfigured() async throws {
         let recorder = RequestRecorder()
         let client = CLIClient(
@@ -160,6 +201,40 @@ final class CLISupportTests: XCTestCase {
         let bodyText = String(data: try XCTUnwrap(request.httpBody), encoding: .utf8)
         XCTAssertTrue(bodyText?.contains("stdin-audio-bytes") == true)
         XCTAssertTrue(bodyText?.contains("name=\"language\"") == true)
+    }
+
+    func testCLIClientTranscribeStdinSerializesWorkflowOptions() async throws {
+        let recorder = RequestRecorder()
+        let client = CLIClient(
+            port: 9876,
+            transport: { request in
+                recorder.record(request)
+                let body = #"{"text":"rewritten","language":null,"duration":1,"processing_time":0.1,"engine":"mock","model":"tiny"}"#
+                return (Data(body.utf8), Self.httpResponse(url: request.url!, statusCode: 200))
+            },
+            stdinReader: {
+                Data("stdin-audio-bytes".utf8)
+            }
+        )
+
+        _ = try await client.transcribe(
+            fileURL: nil,
+            language: nil,
+            languageHints: [],
+            task: nil,
+            targetLanguage: nil,
+            workflow: "Aggressive Rewrite",
+            workflowProvider: "Gemma 4 (MLX)",
+            workflowModel: "gemma-4-e2b-it-4bit"
+        )
+
+        let bodyText = String(data: try XCTUnwrap(recorder.recordedRequest?.httpBody), encoding: .utf8)
+        XCTAssertTrue(bodyText?.contains("name=\"workflow\"") == true)
+        XCTAssertTrue(bodyText?.contains("Aggressive Rewrite") == true)
+        XCTAssertTrue(bodyText?.contains("name=\"workflow_provider\"") == true)
+        XCTAssertTrue(bodyText?.contains("Gemma 4 (MLX)") == true)
+        XCTAssertTrue(bodyText?.contains("name=\"workflow_model\"") == true)
+        XCTAssertTrue(bodyText?.contains("gemma-4-e2b-it-4bit") == true)
     }
 
     @MainActor
