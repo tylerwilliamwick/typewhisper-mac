@@ -44,6 +44,7 @@
 - Global fallback workflow when no app- or URL-specific workflow matches
 - Notch, Overlay, and Minimal indicator styles
 - Real mic dictation into TextEdit with a known phrase
+- API-triggered real mic TextEdit smoke: run `scripts/smoke_real_dictation_textedit.sh` and save warmup, session, TextEdit, and log artifacts. Requires microphone capture of speaker audio plus Accessibility insertion permission.
 - Accessibility insertion matrix: TextEdit, Notes, browser text area, and Slack or equivalent
 - Notch screenshot evidence for recording, transcribing, and final states
 - Transcript preview toggle for Notch and Overlay
