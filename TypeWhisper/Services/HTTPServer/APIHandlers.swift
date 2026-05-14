@@ -948,6 +948,8 @@ final class APIHandlers: @unchecked Sendable {
                 model: llmResolution.model,
                 processing_time: Date().timeIntervalSince(start)
             ))
+        } catch let error as LLMError {
+            return .error(status: statusCode(for: error), message: "Workflow processing failed: \(error.localizedDescription)")
         } catch {
             return .error(status: 500, message: "Workflow processing failed: \(error.localizedDescription)")
         }
@@ -963,19 +965,25 @@ final class APIHandlers: @unchecked Sendable {
         }
 
         if let workflowId {
-            guard let uuid = UUID(uuidString: workflowId) else {
-                throw WorkflowResolveError.invalidWorkflowId
+            if let uuid = UUID(uuidString: workflowId) {
+                guard let workflow = workflowService.workflow(id: uuid) else {
+                    throw WorkflowResolveError.notFound
+                }
+                return workflow
             }
-            guard let workflow = workflowService.workflow(id: uuid) else {
-                throw WorkflowResolveError.notFound
-            }
-            return workflow
+
+            return try resolveWorkflowByExactName(workflowId)
         }
 
         guard let workflowName else {
             throw WorkflowResolveError.missingSelector
         }
 
+        return try resolveWorkflowByExactName(workflowName)
+    }
+
+    @MainActor
+    private func resolveWorkflowByExactName(_ workflowName: String) throws -> Workflow {
         let matches = workflowService.workflows.filter { $0.name == workflowName }
         guard !matches.isEmpty else {
             throw WorkflowResolveError.notFound
@@ -984,6 +992,19 @@ final class APIHandlers: @unchecked Sendable {
             throw WorkflowResolveError.ambiguous
         }
         return workflow
+    }
+
+    private func statusCode(for error: LLMError) -> Int {
+        switch error {
+        case .inputTooLong:
+            413
+        case .noProviderConfigured, .noApiKey, .providerNotReady:
+            409
+        case .notAvailable:
+            503
+        case .providerError:
+            500
+        }
     }
 
     @MainActor

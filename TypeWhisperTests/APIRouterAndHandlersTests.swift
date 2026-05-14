@@ -32,6 +32,7 @@ final class APIRouterAndHandlersTests: XCTestCase {
         var configuredProviderName = "Gemini"
         var requiresExternalCredentials = true
         var unavailableReason: String?
+        var processError: Error?
         var restoreMakesAvailable = false
         nonisolated(unsafe) private var _lastSystemPrompt: String?
         nonisolated(unsafe) private var _lastUserText: String?
@@ -80,6 +81,9 @@ final class APIRouterAndHandlersTests: XCTestCase {
                 _lastUserText = userText
                 _lastRequestedModel = model
             }
+            if let processError {
+                throw processError
+            }
             return responseText
         }
 
@@ -94,6 +98,9 @@ final class APIRouterAndHandlersTests: XCTestCase {
                 _lastUserText = userText
                 _lastRequestedModel = model
                 _lastTemperatureDirective = temperatureDirective
+            }
+            if let processError {
+                throw processError
             }
             return responseText
         }
@@ -981,6 +988,110 @@ final class APIRouterAndHandlersTests: XCTestCase {
         XCTAssertEqual(json["text"] as? String, "Processed by UUID")
         XCTAssertEqual(json["workflow_id"] as? String, workflow.id.uuidString)
         XCTAssertEqual(plugin.lastUserText, "Original UUID text")
+    }
+
+    @MainActor
+    func testWorkflowProcessWorkflowIdFallsBackToNameWhenNotUUID() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory)
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "com.typewhisper.mock.llm"
+        plugin.models = [PluginModelInfo(id: "mock-model", displayName: "Mock Model")]
+        plugin.responseText = "Processed by name fallback"
+        let manifest = PluginManifest(
+            id: "com.typewhisper.mock.llm",
+            name: "Mock LLM",
+            version: "1.0.0",
+            principalClass: "APIRouterMockLLMProviderPlugin"
+        )
+        PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+            manifest: manifest,
+            instance: plugin,
+            bundle: Bundle.main,
+            sourceURL: appSupportDirectory,
+            isEnabled: true
+        ))
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "Aggressive Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+        ))
+
+        let response = try await XCTUnwrap(context?.router).route(HTTPRequest(
+            method: "POST",
+            path: "/v1/workflows/process",
+            queryParams: [:],
+            headers: ["content-type": "application/json"],
+            body: try JSONSerialization.data(withJSONObject: [
+                "workflow_id": "Aggressive Rewrite",
+                "text": "Original text",
+                "provider": "com.typewhisper.mock.llm",
+                "model": "mock-model"
+            ])
+        ))
+        let json = try Self.jsonObject(response)
+
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(json["text"] as? String, "Processed by name fallback")
+        XCTAssertEqual(json["workflow_id"] as? String, workflow.id.uuidString)
+        XCTAssertEqual(json["workflow_name"] as? String, "Aggressive Rewrite")
+    }
+
+    @MainActor
+    func testWorkflowProcessMapsNoAPIKeyToConflict() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory)
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "com.typewhisper.mock.llm"
+        plugin.models = [PluginModelInfo(id: "mock-model", displayName: "Mock Model")]
+        plugin.processError = LLMError.noApiKey
+        let manifest = PluginManifest(
+            id: "com.typewhisper.mock.llm",
+            name: "Mock LLM",
+            version: "1.0.0",
+            principalClass: "APIRouterMockLLMProviderPlugin"
+        )
+        PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+            manifest: manifest,
+            instance: plugin,
+            bundle: Bundle.main,
+            sourceURL: appSupportDirectory,
+            isEnabled: true
+        ))
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "API Key Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+        ))
+
+        let response = try await XCTUnwrap(context?.router).route(HTTPRequest(
+            method: "POST",
+            path: "/v1/workflows/process",
+            queryParams: [:],
+            headers: ["content-type": "application/json"],
+            body: try JSONSerialization.data(withJSONObject: [
+                "workflow_id": workflow.id.uuidString,
+                "text": "Original text",
+                "provider": "com.typewhisper.mock.llm",
+                "model": "mock-model"
+            ])
+        ))
+
+        XCTAssertEqual(response.status, 409)
     }
 
     @MainActor
