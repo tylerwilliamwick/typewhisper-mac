@@ -246,7 +246,9 @@ class PromptProcessingService: ObservableObject {
             throw LLMError.noApiKey
         }
 
-        normalizeSelectedCloudModelIfNeeded(for: effectiveId)
+        if providerOverride == nil && cloudModelOverride == nil {
+            normalizeSelectedCloudModelIfNeeded(for: effectiveId)
+        }
         let requestedModel = cloudModelOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedRequestedModel = requestedModel?.isEmpty == false ? requestedModel : nil
         let model: String? = if normalizedRequestedModel != nil || useDefaultCloudModelWhenOverrideMissing {

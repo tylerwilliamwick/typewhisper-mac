@@ -1032,6 +1032,71 @@ final class APIRouterAndHandlersTests: XCTestCase {
     }
 
     @MainActor
+    func testWorkflowProcessOverridesDoNotPersistGlobalModelSelection() async throws {
+        let modelKey = "llmCloudModel"
+        let originalModel = UserDefaults.standard.object(forKey: modelKey)
+        defer {
+            if let originalModel {
+                UserDefaults.standard.set(originalModel, forKey: modelKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: modelKey)
+            }
+        }
+
+        UserDefaults.standard.set("persisted-global-model", forKey: modelKey)
+
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+        }
+        let originalLoadedPlugins = Self.preserveLoadedPlugins()
+        defer { Self.restoreLoadedPlugins(originalLoadedPlugins) }
+
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory)
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "com.typewhisper.mock.llm"
+        plugin.models = [PluginModelInfo(id: "mock-model", displayName: "Mock Model")]
+        plugin.responseText = "Rewritten text"
+        PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+            manifest: PluginManifest(
+                id: "com.typewhisper.mock.llm",
+                name: "Mock LLM",
+                version: "1.0.0",
+                principalClass: "APIRouterMockLLMProviderPlugin"
+            ),
+            instance: plugin,
+            bundle: Bundle.main,
+            sourceURL: appSupportDirectory,
+            isEnabled: true
+        ))
+        _ = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "No Persist Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+        ))
+
+        let response = try await XCTUnwrap(context?.router).route(HTTPRequest(
+            method: "POST",
+            path: "/v1/workflows/process",
+            queryParams: [:],
+            headers: ["content-type": "application/json"],
+            body: try JSONSerialization.data(withJSONObject: [
+                "workflow": "No Persist Rewrite",
+                "text": "Original text",
+                "provider": "com.typewhisper.mock.llm",
+                "model": "mock-model"
+            ])
+        ))
+
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(plugin.lastRequestedModel, "mock-model")
+        XCTAssertEqual(UserDefaults.standard.string(forKey: modelKey), "persisted-global-model")
+    }
+
+    @MainActor
     func testWorkflowProcessResolvesWorkflowByUUID() async throws {
         let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
         var context: APIContext?
