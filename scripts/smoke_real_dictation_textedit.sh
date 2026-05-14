@@ -47,6 +47,8 @@ fi
 CLI_PATH="${TYPEWHISPER_CLI_PATH:-typewhisper}"
 ENGINE="${TYPEWHISPER_ENGINE:-parakeet}"
 MODEL="${TYPEWHISPER_MODEL:-parakeet-tdt-0.6b-v3}"
+WORKFLOW_PROVIDER="${TYPEWHISPER_WORKFLOW_PROVIDER:-Gemma 4 (MLX)}"
+WORKFLOW_MODEL="${TYPEWHISPER_WORKFLOW_MODEL:-gemma-4-e2b-it-4bit}"
 PHRASE="${TYPEWHISPER_DICTATION_PHRASE:-type whisper microphone smoke test}"
 EXPECTED="${TYPEWHISPER_DICTATION_EXPECTED:-type whisper}"
 LOG_LOOKBACK="${TYPEWHISPER_LOG_LOOKBACK:-10m}"
@@ -228,6 +230,12 @@ defaults write "${PREF_DOMAIN}" selectedModelId -string "${MODEL}"
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.parakeet.selectedModel" -string "${MODEL}"
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.parakeet.loadedModel" -string "${MODEL}"
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.parakeet.selectedVersion" -string v3
+defaults write "${PREF_DOMAIN}" llmProviderType -string "${WORKFLOW_PROVIDER}"
+defaults write "${PREF_DOMAIN}" llmCloudModel -string "${WORKFLOW_MODEL}"
+defaults write "${PREF_DOMAIN}" workflowDefaultLLMProviderId -string "${WORKFLOW_PROVIDER}"
+defaults write "${PREF_DOMAIN}" workflowDefaultLLMCloudModel -string "${WORKFLOW_MODEL}"
+defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.gemma4.selectedLLMModel" -string "${WORKFLOW_MODEL}"
+defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.gemma4.loadedModel" -string "${WORKFLOW_MODEL}"
 
 open -gj "${APP_PATH}"
 for _ in {1..20}; do
