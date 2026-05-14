@@ -90,6 +90,8 @@ PORT_FILE_EXISTED=0
 TEXTEDIT_OPENED=0
 APP_WAS_RUNNING=0
 RELAUNCH_AFTER_SMOKE="${TYPEWHISPER_RELAUNCH_AFTER_SMOKE:-1}"
+USER_TCC_DB="${HOME}/Library/Application Support/com.apple.TCC/TCC.db"
+SYSTEM_TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
 
 require_command() {
   command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
@@ -126,6 +128,38 @@ curl_json() {
     die "curl failed for ${method} ${url}: $(cat "${output}" 2>/dev/null || true)"
   }
   [[ "${status}" =~ ^2 ]] || die "HTTP ${status} for ${method} ${url}: $(cat "${output}")"
+}
+
+tcc_auth_value() {
+  local db="$1"
+  local service="$2"
+  local client="$3"
+
+  sqlite3 "${db}" \
+    "select auth_value from access where service='${service}' and client='${client}' order by last_modified desc limit 1;" \
+    2>/dev/null || true
+}
+
+request_permission_flag() {
+  local flag="$1"
+
+  open -W -n "${APP_PATH}" --args "${flag}" >/dev/null 2>&1 || true
+}
+
+require_tcc_permission() {
+  local label="$1"
+  local db="$2"
+  local service="$3"
+  local request_flag="$4"
+  local auth_value
+
+  auth_value="$(tcc_auth_value "${db}" "${service}" "${BUNDLE_ID}")"
+  if [[ "${auth_value}" != "2" ]]; then
+    request_permission_flag "${request_flag}"
+    auth_value="$(tcc_auth_value "${db}" "${service}" "${BUNDLE_ID}")"
+  fi
+
+  [[ "${auth_value}" == "2" ]] || die "${label} permission is not granted for ${BUNDLE_ID}."
 }
 
 cleanup() {
@@ -193,6 +227,7 @@ require_command nc
 require_command rg
 
 [[ -d "${APP_PATH}" ]] || die "App not found: ${APP_PATH}"
+[[ -n "${BUNDLE_ID}" ]] || die "Could not resolve app bundle identifier for ${APP_PATH}."
 if [[ "${CLI_PATH}" == */* ]]; then
   [[ -x "${CLI_PATH}" ]] || die "CLI not executable: ${CLI_PATH}"
 else
@@ -236,6 +271,9 @@ defaults write "${PREF_DOMAIN}" workflowDefaultLLMProviderId -string "${WORKFLOW
 defaults write "${PREF_DOMAIN}" workflowDefaultLLMCloudModel -string "${WORKFLOW_MODEL}"
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.gemma4.selectedLLMModel" -string "${WORKFLOW_MODEL}"
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.gemma4.loadedModel" -string "${WORKFLOW_MODEL}"
+
+require_tcc_permission "Microphone" "${USER_TCC_DB}" "kTCCServiceMicrophone" "--request-microphone-permission"
+require_tcc_permission "Accessibility" "${SYSTEM_TCC_DB}" "kTCCServiceAccessibility" "--request-accessibility-permission"
 
 open -gj "${APP_PATH}"
 for _ in {1..20}; do
