@@ -40,6 +40,23 @@ enum DockIconVisibility {
     }
 }
 
+enum SetupWizardPermissionRecovery {
+    struct LaunchAction {
+        let shouldShowRecoveryUI: Bool
+        let shouldResetSetupWizardCompleted: Bool
+    }
+
+    static func launchAction(
+        microphonePermissionGranted: Bool,
+        setupWizardCompleted: Bool
+    ) -> LaunchAction {
+        LaunchAction(
+            shouldShowRecoveryUI: !microphonePermissionGranted,
+            shouldResetSetupWizardCompleted: false
+        )
+    }
+}
+
 struct TypeWhisperApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @AppStorage(UserDefaultsKeys.showMenuBarIcon) private var showMenuBarIcon = true
@@ -402,8 +419,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
         }
 
         // Auto-open Settings with setup wizard when microphone permission is not yet granted
-        if AVAudioApplication.shared.recordPermission != .granted {
-            UserDefaults.standard.set(false, forKey: UserDefaultsKeys.setupWizardCompleted)
+        let permissionRecoveryAction = SetupWizardPermissionRecovery.launchAction(
+            microphonePermissionGranted: AVAudioApplication.shared.recordPermission == .granted,
+            setupWizardCompleted: UserDefaults.standard.bool(forKey: UserDefaultsKeys.setupWizardCompleted)
+        )
+        if permissionRecoveryAction.shouldShowRecoveryUI {
             HomeViewModel.shared.showSetupWizard = true
             NSApp.setActivationPolicy(.regular)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {

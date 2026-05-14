@@ -132,6 +132,28 @@ final class ErrorLogService: ObservableObject {
         loadEntries()
     }
 
+    static func redactedDiagnosticMessage(_ message: String) -> String {
+        var redacted = message
+        let replacements: [(pattern: String, template: String)] = [
+            (#"(?i)(Authorization\s*:\s*Bearer\s+)([^\s,;]+)"#, "$1[REDACTED]"),
+            (#"(?i)(x-typewhisper-api-token\s*:\s*)([^\s,;]+)"#, "$1[REDACTED]"),
+            (#"(?i)\b(api_key)(\s*[:=]\s*)(["']?)([^"'\s,;&}]+)(["']?)"#, "$1$2$3[REDACTED]$5"),
+            (#"(?i)\b(token)(\s*[:=]\s*)(["']?)([^"'\s,;&}]+)(["']?)"#, "$1$2$3[REDACTED]$5")
+        ]
+
+        for replacement in replacements {
+            guard let regex = try? NSRegularExpression(pattern: replacement.pattern) else { continue }
+            let range = NSRange(redacted.startIndex..<redacted.endIndex, in: redacted)
+            redacted = regex.stringByReplacingMatches(
+                in: redacted,
+                range: range,
+                withTemplate: replacement.template
+            )
+        }
+
+        return redacted
+    }
+
     func addEntry(message: String, category: String = "general") {
         let entry = ErrorLogEntry(message: message, category: category)
         entries.insert(entry, at: 0)
@@ -254,7 +276,11 @@ final class ErrorLogService: ObservableObject {
                 errorEntries: entries.count
             ),
             errors: entries.map {
-                .init(timestamp: $0.timestamp, category: $0.category, message: $0.message)
+                .init(
+                    timestamp: $0.timestamp,
+                    category: $0.category,
+                    message: Self.redactedDiagnosticMessage($0.message)
+                )
             }
         )
     }

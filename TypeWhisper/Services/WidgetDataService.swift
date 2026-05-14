@@ -23,7 +23,7 @@ final class WidgetDataService {
         WidgetCenter.shared.reloadAllTimelines()
     }
 
-    private func buildWidgetData(records: [TranscriptionRecord]) -> WidgetData {
+    func buildWidgetData(records: [TranscriptionRecord]) -> WidgetData {
         let calendar = Calendar.current
         let now = Date()
         let startOfToday = calendar.startOfDay(for: now)
