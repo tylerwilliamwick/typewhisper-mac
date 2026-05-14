@@ -1095,6 +1095,215 @@ final class APIRouterAndHandlersTests: XCTestCase {
     }
 
     @MainActor
+    func testWorkflowProcessRejectsUnknownWorkflow() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory)
+
+        let response = try await XCTUnwrap(context?.router).route(HTTPRequest(
+            method: "POST",
+            path: "/v1/workflows/process",
+            queryParams: [:],
+            headers: ["content-type": "application/json"],
+            body: try JSONSerialization.data(withJSONObject: [
+                "workflow_id": UUID().uuidString,
+                "text": "Original text"
+            ])
+        ))
+
+        XCTAssertEqual(response.status, 404)
+    }
+
+    @MainActor
+    func testWorkflowProcessRejectsDictationOnlyWorkflowAsNotProcessable() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory)
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "Dictation Only",
+            template: .dictation,
+            trigger: .manual()
+        ))
+
+        let response = try await XCTUnwrap(context?.router).route(HTTPRequest(
+            method: "POST",
+            path: "/v1/workflows/process",
+            queryParams: [:],
+            headers: ["content-type": "application/json"],
+            body: try JSONSerialization.data(withJSONObject: [
+                "workflow_id": workflow.id.uuidString,
+                "text": "Original text"
+            ])
+        ))
+
+        XCTAssertEqual(response.status, 409)
+    }
+
+    @MainActor
+    func testWorkflowProcessTrimsProviderAndModelOverrides() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory)
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "com.typewhisper.mock.llm"
+        plugin.models = [PluginModelInfo(id: "mock-model", displayName: "Mock Model")]
+        plugin.responseText = "Trimmed result"
+        let manifest = PluginManifest(
+            id: "com.typewhisper.mock.llm",
+            name: "Mock LLM",
+            version: "1.0.0",
+            principalClass: "APIRouterMockLLMProviderPlugin"
+        )
+        PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+            manifest: manifest,
+            instance: plugin,
+            bundle: Bundle.main,
+            sourceURL: appSupportDirectory,
+            isEnabled: true
+        ))
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "Trim Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+        ))
+
+        let response = try await XCTUnwrap(context?.router).route(HTTPRequest(
+            method: "POST",
+            path: "/v1/workflows/process",
+            queryParams: [:],
+            headers: ["content-type": "application/json"],
+            body: try JSONSerialization.data(withJSONObject: [
+                "workflow_id": workflow.id.uuidString,
+                "text": "Original text",
+                "provider": "  com.typewhisper.mock.llm \n",
+                "model": "\n mock-model  "
+            ])
+        ))
+        let json = try Self.jsonObject(response)
+
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(json["provider"] as? String, "com.typewhisper.mock.llm")
+        XCTAssertEqual(json["model"] as? String, "mock-model")
+        XCTAssertEqual(plugin.lastRequestedModel, "mock-model")
+    }
+
+    @MainActor
+    func testWorkflowProcessMapsProviderErrorToServerError() async throws {
+        let response = try await Self.workflowProcessResponse(
+            appSupportDirectory: TestSupport.makeTemporaryDirectory(),
+            processError: LLMError.providerError("boom")
+        )
+
+        XCTAssertEqual(response.status, 500)
+    }
+
+    @MainActor
+    func testWorkflowProcessMapsNoProviderConfiguredToConflict() async throws {
+        let response = try await Self.workflowProcessResponse(
+            appSupportDirectory: TestSupport.makeTemporaryDirectory(),
+            processError: LLMError.noProviderConfigured
+        )
+
+        XCTAssertEqual(response.status, 409)
+    }
+
+    @MainActor
+    func testWorkflowProcessMapsProviderNotReadyToConflict() async throws {
+        let response = try await Self.workflowProcessResponse(
+            appSupportDirectory: TestSupport.makeTemporaryDirectory(),
+            processError: LLMError.providerNotReady("loading")
+        )
+
+        XCTAssertEqual(response.status, 409)
+    }
+
+    @MainActor
+    func testWorkflowProcessMapsNotAvailableToServiceUnavailable() async throws {
+        let response = try await Self.workflowProcessResponse(
+            appSupportDirectory: TestSupport.makeTemporaryDirectory(),
+            processError: LLMError.notAvailable
+        )
+
+        XCTAssertEqual(response.status, 503)
+    }
+
+    @MainActor
+    func testWorkflowProcessMapsInputTooLongToPayloadTooLarge() async throws {
+        let response = try await Self.workflowProcessResponse(
+            appSupportDirectory: TestSupport.makeTemporaryDirectory(),
+            processError: LLMError.inputTooLong
+        )
+
+        XCTAssertEqual(response.status, 413)
+    }
+
+    @MainActor
+    private static func workflowProcessResponse(
+        appSupportDirectory: URL,
+        processError: Error
+    ) async throws -> HTTPResponse {
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        context = makeAPIContext(appSupportDirectory: appSupportDirectory)
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "com.typewhisper.mock.llm"
+        plugin.models = [PluginModelInfo(id: "mock-model", displayName: "Mock Model")]
+        plugin.processError = processError
+        let manifest = PluginManifest(
+            id: "com.typewhisper.mock.llm",
+            name: "Mock LLM",
+            version: "1.0.0",
+            principalClass: "APIRouterMockLLMProviderPlugin"
+        )
+        PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+            manifest: manifest,
+            instance: plugin,
+            bundle: Bundle.main,
+            sourceURL: appSupportDirectory,
+            isEnabled: true
+        ))
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "Error Mapping Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+        ))
+
+        return try await XCTUnwrap(context?.router).route(HTTPRequest(
+            method: "POST",
+            path: "/v1/workflows/process",
+            queryParams: [:],
+            headers: ["content-type": "application/json"],
+            body: try JSONSerialization.data(withJSONObject: [
+                "workflow_id": workflow.id.uuidString,
+                "text": "Original text",
+                "provider": "com.typewhisper.mock.llm",
+                "model": "mock-model"
+            ])
+        ))
+    }
+
+    @MainActor
     func testWorkflowProcessRejectsDisabledWorkflow() async throws {
         let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
         var context: APIContext?
