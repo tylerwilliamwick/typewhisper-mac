@@ -855,6 +855,44 @@ final class WorkflowServiceTests: XCTestCase {
         XCTAssertEqual(capturedModel, "gemma-4-large")
     }
 
+    func testWorkflowTextProcessingServiceUsesRequestScopedLLMOverrides() async throws {
+        let workflow = Workflow(
+            name: "Aggressive Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(
+                settings: ["instruction": "Rewrite aggressively."],
+                providerId: "stored-provider",
+                cloudModel: "stored-model"
+            )
+        )
+
+        var capturedProvider: String?
+        var capturedModel: String?
+        let service = WorkflowTextProcessingService(
+            promptProcessor: { _, _, providerId, cloudModel, _ in
+                capturedProvider = providerId
+                capturedModel = cloudModel
+                return "rewritten text"
+            },
+            appleTranslator: nil,
+            llmSelectionProvider: { _ in
+                ("default-provider", "default-model")
+            }
+        )
+
+        let result = try await service.process(
+            workflow: workflow,
+            text: "raw text",
+            providerOverride: "Gemma 4 (MLX)",
+            cloudModelOverride: "gemma-4-e2b-it-4bit"
+        )
+
+        XCTAssertEqual(result, "rewritten text")
+        XCTAssertEqual(capturedProvider, "Gemma 4 (MLX)")
+        XCTAssertEqual(capturedModel, "gemma-4-e2b-it-4bit")
+    }
+
     func testWorkflowTextProcessingServiceMissingAppleTranslatorReturnsOriginalText() async throws {
         let workflow = Workflow(
             name: "Apple Translate",

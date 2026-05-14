@@ -88,7 +88,9 @@ struct WorkflowTextProcessingService {
         text: String,
         fallbackTranslationTarget: String? = nil,
         detectedLanguage: String? = nil,
-        configuredLanguage: String? = nil
+        configuredLanguage: String? = nil,
+        providerOverride: String? = nil,
+        cloudModelOverride: String? = nil
     ) async throws -> String {
         if workflow.usesAppleTranslate {
             return try await processAppleTranslate(
@@ -113,8 +115,8 @@ struct WorkflowTextProcessingService {
         return try await promptProcessor(
             systemPrompt,
             text,
-            selection.providerId,
-            selection.cloudModel,
+            providerOverride ?? selection.providerId,
+            cloudModelOverride ?? selection.cloudModel,
             behavior.temperatureDirective
         )
     }
