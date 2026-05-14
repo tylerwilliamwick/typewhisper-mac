@@ -36,17 +36,24 @@
 - First dictation
 - File transcription
 - Workflow prompt action
+- Hidden app workflow smoke: run `scripts/smoke_hidden_workflow.sh` and save JSON, RSS, and log artifacts. This verifies hidden AppKit launch, not daemon mode.
 - Workflow setup step (cross-tab navigation)
 - History edit/export
 - Post-processing transparency in history and indicators
 - Workflow matching for app + URL, URL-only, app-only, direct hotkey, and fallback triggers
 - Global fallback workflow when no app- or URL-specific workflow matches
 - Notch, Overlay, and Minimal indicator styles
+- Real mic dictation into TextEdit with a known phrase
+- Accessibility insertion matrix: TextEdit, Notes, browser text area, and Slack or equivalent
+- Notch screenshot evidence for recording, transcribing, and final states
 - Transcript preview toggle for Notch and Overlay
+- WidgetKit rendered timeline refresh check
 - Plugin enable/disable
+- Plugin Marketplace install, update, disable, enable, and uninstall flow
 - Local model plugin settings: save and remove HuggingFace token, then verify download error copy for Qwen3, Granite, Voxtral, and Supertonic
 - Supertonic plugin: verify OpenRAIL-M license checkbox gates the first model download and that changed license revision requires re-acceptance
 - Gemma 4 plugin: verify E2B/E4B 4-bit download and load, and verify E4B 8-bit plus 26B-A4B remain visible but disabled with explanatory copy
+- Clean-machine/offline Parakeet readiness check with network disabled after model cache prep
 - Community term pack download and apply
 - Built-in term packs render localized metadata in English and German
 - App audio recording with separate tracks
@@ -74,6 +81,8 @@
 - Per-request STT engine/model selection
   - HTTP API: send `engine`/`model` in the `/v1/transcribe` request and verify the returned metadata
   - CLI: `typewhisper transcribe --engine <id> --model <id>` against a running local server
+- Two-hour repeated transcribe plus workflow memory soak with RSS samples
+- Crash/log audit: inspect `~/Library/Logs/DiagnosticReports` and `log show --last 2h --predicate 'process == "TypeWhisper"'`
 - Multilingual language hints
   - Open the language picker, search, select multiple languages, verify the selected count
   - Run a dictation and confirm the hints reach the engine

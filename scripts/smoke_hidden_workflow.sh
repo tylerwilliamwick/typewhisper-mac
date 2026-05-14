@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_PATH="${TYPEWHISPER_APP_PATH:-/Applications/TypeWhisper.app}"
+CLI_PATH="${TYPEWHISPER_CLI_PATH:-typewhisper}"
+WORKFLOW_NAME="${TYPEWHISPER_WORKFLOW:-Aggressive Rewrite}"
+ENGINE="${TYPEWHISPER_ENGINE:-parakeet}"
+MODEL="${TYPEWHISPER_MODEL:-parakeet-tdt-0.6b-v3}"
+WORKFLOW_PROVIDER="${TYPEWHISPER_WORKFLOW_PROVIDER:-Gemma 4 (MLX)}"
+WORKFLOW_MODEL="${TYPEWHISPER_WORKFLOW_MODEL:-gemma-4-e2b-it-4bit}"
+PREF_DOMAIN="${TYPEWHISPER_PREF_DOMAIN:-com.typewhisper.mac.dev}"
+if [[ -n "${TYPEWHISPER_APP_SUPPORT_DIR:-}" ]]; then
+  SUPPORT_DIR="${TYPEWHISPER_APP_SUPPORT_DIR}"
+elif [[ "${PREF_DOMAIN}" == *.dev ]]; then
+  SUPPORT_DIR="${HOME}/Library/Application Support/TypeWhisper-Dev"
+else
+  SUPPORT_DIR="${HOME}/Library/Application Support/TypeWhisper"
+fi
+DISCOVERY_FILE="${SUPPORT_DIR}/api-discovery.json"
+PORT_FILE="${SUPPORT_DIR}/api-port"
+TMP_DIR="$(mktemp -d /tmp/typewhisper-hidden-workflow.XXXXXX)"
+PREF_BACKUP="${TMP_DIR}/prefs.plist"
+AUDIO_AIFF="${TMP_DIR}/smoke.aiff"
+AUDIO_WAV="${TMP_DIR}/smoke.wav"
+OUTPUT_JSON="${TMP_DIR}/output.json"
+RSS_OUTPUT="${TMP_DIR}/rss.txt"
+LOG_OUTPUT="${TMP_DIR}/typewhisper.log"
+PREF_EXPORTED=0
+PREF_DOMAIN_EXISTED=0
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+}
+
+cleanup() {
+  local status=$?
+
+  if [[ -n "${PID:-}" ]]; then
+    ps -o pid,rss,command -p "${PID}" > "${RSS_OUTPUT}" 2>/dev/null || true
+  fi
+
+  log show --last 10m --predicate 'process == "TypeWhisper"' --style compact > "${LOG_OUTPUT}" 2>/dev/null || true
+
+  if [[ "${PREF_EXPORTED}" == "1" ]]; then
+    defaults import "${PREF_DOMAIN}" "${PREF_BACKUP}" >/dev/null 2>&1 || true
+  elif [[ "${PREF_DOMAIN_EXISTED}" == "0" ]]; then
+    defaults delete "${PREF_DOMAIN}" >/dev/null 2>&1 || true
+  else
+    echo "WARNING: Pref backup unavailable; leaving ${PREF_DOMAIN} as-is." >&2
+  fi
+
+  rm -f "${DISCOVERY_FILE}" "${PORT_FILE}" >/dev/null 2>&1 || true
+
+  echo "Hidden app smoke artifacts: ${TMP_DIR}"
+  exit "${status}"
+}
+trap cleanup EXIT
+
+echo "TypeWhisper hidden app workflow smoke, not daemon verification."
+
+require_command defaults
+require_command jq
+require_command curl
+require_command say
+require_command ffmpeg
+require_command nc
+
+[[ -d "${APP_PATH}" ]] || die "App not found: ${APP_PATH}"
+if [[ "${CLI_PATH}" == */* ]]; then
+  [[ -x "${CLI_PATH}" ]] || die "CLI not executable: ${CLI_PATH}"
+else
+  require_command "${CLI_PATH}"
+fi
+
+mkdir -p "${SUPPORT_DIR}"
+rm -f "${DISCOVERY_FILE}" "${PORT_FILE}"
+
+if defaults read "${PREF_DOMAIN}" >/dev/null 2>&1; then
+  PREF_DOMAIN_EXISTED=1
+fi
+if defaults export "${PREF_DOMAIN}" "${PREF_BACKUP}" >/dev/null 2>&1; then
+  PREF_EXPORTED=1
+fi
+
+defaults write "${PREF_DOMAIN}" apiServerEnabled -bool true
+defaults write "${PREF_DOMAIN}" apiServerRequiresAuthentication -bool true
+defaults write "${PREF_DOMAIN}" selectedEngine -string "${ENGINE}"
+defaults write "${PREF_DOMAIN}" selectedModelId -string "${MODEL}"
+defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.parakeet.selectedModel" -string "${MODEL}"
+defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.parakeet.loadedModel" -string "${MODEL}"
+defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.parakeet.selectedVersion" -string v3
+defaults write "${PREF_DOMAIN}" llmProviderType -string "${WORKFLOW_PROVIDER}"
+defaults write "${PREF_DOMAIN}" llmCloudModel -string "${WORKFLOW_MODEL}"
+defaults write "${PREF_DOMAIN}" workflowDefaultLLMProviderId -string "${WORKFLOW_PROVIDER}"
+defaults write "${PREF_DOMAIN}" workflowDefaultLLMCloudModel -string "${WORKFLOW_MODEL}"
+defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.gemma4.selectedLLMModel" -string "${WORKFLOW_MODEL}"
+defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.gemma4.loadedModel" -string "${WORKFLOW_MODEL}"
+
+open -gj "${APP_PATH}"
+
+for _ in {1..20}; do
+  PID="$(pgrep -x TypeWhisper | head -n 1 || true)"
+  if [[ -n "${PID}" ]]; then
+    break
+  fi
+  sleep 1
+done
+
+for _ in {1..60}; do
+  if [[ -f "${DISCOVERY_FILE}" ]] && jq -e '.port' "${DISCOVERY_FILE}" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+
+[[ -f "${DISCOVERY_FILE}" ]] || die "API discovery file not found: ${DISCOVERY_FILE}"
+
+PORT="$(jq -r '.port' "${DISCOVERY_FILE}")"
+TOKEN="$(jq -r '.token // empty' "${DISCOVERY_FILE}")"
+[[ "${PORT}" =~ ^[0-9]+$ ]] || die "Invalid API discovery port: ${PORT}"
+
+TCP_READY=0
+for _ in {1..30}; do
+  if nc -z 127.0.0.1 "${PORT}" >/dev/null 2>&1; then
+    TCP_READY=1
+    break
+  fi
+  sleep 1
+done
+[[ "${TCP_READY}" == "1" ]] || die "TCP port did not become ready on 127.0.0.1:${PORT}"
+
+CURL_AUTH_ARGS=()
+if [[ -n "${TOKEN}" ]]; then
+  CURL_AUTH_ARGS=(-H "Authorization: Bearer ${TOKEN}")
+fi
+
+STATUS_READY=0
+for _ in {1..30}; do
+  if curl -fsS "${CURL_AUTH_ARGS[@]}" "http://127.0.0.1:${PORT}/v1/status" > "${TMP_DIR}/status.json" 2>/dev/null; then
+    STATUS_READY=1
+    break
+  fi
+  sleep 1
+done
+[[ "${STATUS_READY}" == "1" ]] || die "API status did not become ready on 127.0.0.1:${PORT}"
+
+say -o "${AUDIO_AIFF}" --data-format=LEI16@16000 "TypeWhisper smoke test."
+ffmpeg -y -hide_banner -loglevel error -i "${AUDIO_AIFF}" "${AUDIO_WAV}"
+
+CLI_DISCOVERY_ARGS=()
+if [[ "${TYPEWHISPER_CLI_DEV_MODE:-}" == "1" || "${TYPEWHISPER_CLI_DEV_MODE:-}" == "true" ]]; then
+  CLI_DISCOVERY_ARGS=(--dev)
+elif [[ -z "${TYPEWHISPER_CLI_DEV_MODE:-}" && "${PREF_DOMAIN}" == *.dev ]]; then
+  CLI_DISCOVERY_ARGS=(--dev)
+fi
+
+"${CLI_PATH}" "${CLI_DISCOVERY_ARGS[@]}" --json transcribe "${AUDIO_WAV}" \
+  --workflow "${WORKFLOW_NAME}" \
+  --engine "${ENGINE}" \
+  --model "${MODEL}" \
+  --await-download \
+  --workflow-provider "${WORKFLOW_PROVIDER}" \
+  --workflow-model "${WORKFLOW_MODEL}" > "${OUTPUT_JSON}"
+
+jq -e '.text | strings | length > 0' "${OUTPUT_JSON}" >/dev/null
+jq -e '.source_text | strings | length > 0' "${OUTPUT_JSON}" >/dev/null
+jq -e '.workflow_name == "'"${WORKFLOW_NAME}"'"' "${OUTPUT_JSON}" >/dev/null
+jq -e '.engine == "'"${ENGINE}"'"' "${OUTPUT_JSON}" >/dev/null
+
+if [[ -n "${PID}" ]]; then
+  ps -o pid,rss,command -p "${PID}" | tee "${RSS_OUTPUT}"
+fi
+
+log show --last 10m --predicate 'process == "TypeWhisper"' --style compact > "${LOG_OUTPUT}" 2>/dev/null || true
+
+echo "Hidden workflow smoke passed."
+cat "${OUTPUT_JSON}"
