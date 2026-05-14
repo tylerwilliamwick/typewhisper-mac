@@ -82,20 +82,20 @@ while let arg = argIterator.next() {
         }
         modelOverride = next
     case "--workflow":
-        guard let next = argIterator.next(), !next.isEmpty else {
-            printError("Error: --workflow requires a value.")
+        guard let next = argIterator.next(), !next.isEmpty, !next.hasPrefix("-") else {
+            printError("Error: --workflow requires a value, not another option.")
             exit(1)
         }
         workflow = next
     case "--workflow-provider":
-        guard let next = argIterator.next(), !next.isEmpty else {
-            printError("Error: --workflow-provider requires a value.")
+        guard let next = argIterator.next(), !next.isEmpty, !next.hasPrefix("-") else {
+            printError("Error: --workflow-provider requires a value, not another option.")
             exit(1)
         }
         workflowProvider = next
     case "--workflow-model":
-        guard let next = argIterator.next(), !next.isEmpty else {
-            printError("Error: --workflow-model requires a value.")
+        guard let next = argIterator.next(), !next.isEmpty, !next.hasPrefix("-") else {
+            printError("Error: --workflow-model requires a value, not another option.")
             exit(1)
         }
         workflowModel = next

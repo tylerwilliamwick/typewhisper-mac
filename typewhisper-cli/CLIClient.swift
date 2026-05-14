@@ -152,7 +152,8 @@ struct CLIClient {
             body.appendFormField("model", value: model, boundary: boundary)
         }
         if let workflow {
-            body.appendFormField("workflow", value: workflow, boundary: boundary)
+            let fieldName = workflowSelectorFieldName(for: workflow)
+            body.appendFormField(fieldName, value: workflow, boundary: boundary)
         }
         if let workflowProvider {
             body.appendFormField("workflow_provider", value: workflowProvider, boundary: boundary)
@@ -214,7 +215,7 @@ struct CLIClient {
             payload["model"] = model
         }
         if let workflow {
-            payload["workflow"] = workflow
+            payload[workflowSelectorFieldName(for: workflow)] = workflow
         }
         if let workflowProvider {
             payload["workflow_provider"] = workflowProvider
@@ -242,6 +243,10 @@ struct CLIClient {
         var request = URLRequest(url: url)
         request.timeoutInterval = 10
         return try await performRequest(request)
+    }
+
+    private func workflowSelectorFieldName(for value: String) -> String {
+        UUID(uuidString: value) == nil ? "workflow" : "workflow_id"
     }
 
     private func performRequest(_ request: URLRequest) async throws -> Data {

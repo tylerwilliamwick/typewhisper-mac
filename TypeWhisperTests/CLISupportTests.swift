@@ -151,6 +151,38 @@ final class CLISupportTests: XCTestCase {
         XCTAssertEqual(body["workflow_model"] as? String, "gemma-4-e2b-it-4bit")
     }
 
+    func testCLIClientTranscribeLocalFileSerializesUUIDWorkflowAsWorkflowId() async throws {
+        let directory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(directory) }
+        let fileURL = directory.appendingPathComponent("recording.wav")
+        try Data("wav-bytes".utf8).write(to: fileURL)
+        let workflowID = "A4C0B152-0B91-4588-B8F8-779870AFFBA9"
+
+        let recorder = RequestRecorder()
+        let client = CLIClient(
+            port: 9876,
+            transport: { request in
+                recorder.record(request)
+                let body = #"{"text":"rewritten","source_text":"raw","language":null,"duration":1,"processing_time":0.1,"engine":"mock","model":"tiny","workflow_id":"A4C0B152-0B91-4588-B8F8-779870AFFBA9"}"#
+                return (Data(body.utf8), Self.httpResponse(url: request.url!, statusCode: 200))
+            }
+        )
+
+        _ = try await client.transcribe(
+            fileURL: fileURL,
+            language: nil,
+            languageHints: [],
+            task: nil,
+            targetLanguage: nil,
+            workflow: workflowID
+        )
+
+        let bodyData = try XCTUnwrap(recorder.recordedRequest?.httpBody)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        XCTAssertEqual(body["workflow_id"] as? String, workflowID)
+        XCTAssertNil(body["workflow"])
+    }
+
     func testCLIClientSendsBearerTokenWhenConfigured() async throws {
         let recorder = RequestRecorder()
         let client = CLIClient(
@@ -235,6 +267,36 @@ final class CLISupportTests: XCTestCase {
         XCTAssertTrue(bodyText?.contains("Gemma 4 (MLX)") == true)
         XCTAssertTrue(bodyText?.contains("name=\"workflow_model\"") == true)
         XCTAssertTrue(bodyText?.contains("gemma-4-e2b-it-4bit") == true)
+    }
+
+    func testCLIClientTranscribeStdinSerializesUUIDWorkflowAsWorkflowId() async throws {
+        let workflowID = "A4C0B152-0B91-4588-B8F8-779870AFFBA9"
+        let recorder = RequestRecorder()
+        let client = CLIClient(
+            port: 9876,
+            transport: { request in
+                recorder.record(request)
+                let body = #"{"text":"rewritten","language":null,"duration":1,"processing_time":0.1,"engine":"mock","model":"tiny"}"#
+                return (Data(body.utf8), Self.httpResponse(url: request.url!, statusCode: 200))
+            },
+            stdinReader: {
+                Data("stdin-audio-bytes".utf8)
+            }
+        )
+
+        _ = try await client.transcribe(
+            fileURL: nil,
+            language: nil,
+            languageHints: [],
+            task: nil,
+            targetLanguage: nil,
+            workflow: workflowID
+        )
+
+        let bodyText = try XCTUnwrap(String(data: try XCTUnwrap(recorder.recordedRequest?.httpBody), encoding: .utf8))
+        XCTAssertTrue(bodyText.contains("name=\"workflow_id\""))
+        XCTAssertTrue(bodyText.contains(workflowID))
+        XCTAssertFalse(bodyText.contains("name=\"workflow\""))
     }
 
     @MainActor
