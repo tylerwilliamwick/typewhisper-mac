@@ -1,4 +1,31 @@
 import Foundation
+import ApplicationServices
+import AVFAudio
+
+if CommandLine.arguments.contains("--request-accessibility-permission") {
+    let options = ["AXTrustedCheckOptionPrompt" as CFString: true] as CFDictionary
+    let trusted = AXIsProcessTrustedWithOptions(options)
+    print(trusted ? "accessibility=granted" : "accessibility=pending")
+    exit(trusted ? 0 : 2)
+}
+
+if CommandLine.arguments.contains("--request-microphone-permission") {
+    let permission = AVAudioApplication.shared.recordPermission
+    if permission == .granted {
+        print("microphone=granted")
+        exit(0)
+    }
+
+    let semaphore = DispatchSemaphore(value: 0)
+    var granted = false
+    AVAudioApplication.requestRecordPermission {
+        granted = $0
+        semaphore.signal()
+    }
+    _ = semaphore.wait(timeout: .now() + 30)
+    print(granted ? "microphone=granted" : "microphone=denied")
+    exit(granted ? 0 : 2)
+}
 
 // Override Bundle.main's localization to support in-app language switching.
 // This must happen before TypeWhisperApp.main() so that all String(localized:)
