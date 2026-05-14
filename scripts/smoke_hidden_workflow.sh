@@ -49,6 +49,9 @@ ENGINE="${TYPEWHISPER_ENGINE:-parakeet}"
 MODEL="${TYPEWHISPER_MODEL:-parakeet-tdt-0.6b-v3}"
 WORKFLOW_PROVIDER="${TYPEWHISPER_WORKFLOW_PROVIDER:-Gemma 4 (MLX)}"
 WORKFLOW_MODEL="${TYPEWHISPER_WORKFLOW_MODEL:-gemma-4-e2b-it-4bit}"
+SMOKE_ITERATIONS="${TYPEWHISPER_SMOKE_ITERATIONS:-1}"
+MAX_RSS_DELTA_KB="${TYPEWHISPER_MAX_RSS_DELTA_KB:-}"
+LOG_LOOKBACK="${TYPEWHISPER_LOG_LOOKBACK:-10m}"
 if [[ -n "${TYPEWHISPER_PREF_DOMAIN:-}" ]]; then
   PREF_DOMAIN="${TYPEWHISPER_PREF_DOMAIN}"
 elif [[ "${FLAVOR}" == "dev" ]]; then
@@ -74,6 +77,9 @@ AUDIO_WAV="${TMP_DIR}/smoke.wav"
 OUTPUT_JSON="${TMP_DIR}/output.json"
 RSS_OUTPUT="${TMP_DIR}/rss.txt"
 LOG_OUTPUT="${TMP_DIR}/typewhisper.log"
+SUMMARY_OUTPUT="${TMP_DIR}/summary.json"
+RSS_START_KB=""
+RSS_END_KB=""
 PREF_EXPORTED=0
 PREF_DOMAIN_EXISTED=0
 DISCOVERY_FILE_EXISTED=0
@@ -83,6 +89,15 @@ require_command() {
   command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
 }
 
+find_typewhisper_pid() {
+  pgrep -f "${APP_PATH}/Contents/MacOS/TypeWhisper" | head -n 1 || true
+}
+
+rss_kb_for_pid() {
+  local pid="$1"
+  ps -o rss= -p "${pid}" 2>/dev/null | awk '{print $1}'
+}
+
 cleanup() {
   local status=$?
 
@@ -90,7 +105,7 @@ cleanup() {
     ps -o pid,rss,command -p "${PID}" > "${RSS_OUTPUT}" 2>/dev/null || true
   fi
 
-  log show --last 10m --predicate 'process == "TypeWhisper"' --style compact > "${LOG_OUTPUT}" 2>/dev/null || true
+  log show --last "${LOG_LOOKBACK}" --predicate 'process == "TypeWhisper"' --style compact > "${LOG_OUTPUT}" 2>/dev/null || true
 
   if [[ "${PREF_EXPORTED}" == "1" ]]; then
     defaults import "${PREF_DOMAIN}" "${PREF_BACKUP}" >/dev/null 2>&1 || true
@@ -127,8 +142,13 @@ require_command curl
 require_command say
 require_command ffmpeg
 require_command nc
+require_command rg
 
 [[ -d "${APP_PATH}" ]] || die "App not found: ${APP_PATH}"
+[[ "${SMOKE_ITERATIONS}" =~ ^[1-9][0-9]*$ ]] || die "TYPEWHISPER_SMOKE_ITERATIONS must be a positive integer."
+if [[ -n "${MAX_RSS_DELTA_KB}" ]]; then
+  [[ "${MAX_RSS_DELTA_KB}" =~ ^[0-9]+$ ]] || die "TYPEWHISPER_MAX_RSS_DELTA_KB must be an integer."
+fi
 if [[ "${CLI_PATH}" == */* ]]; then
   [[ -x "${CLI_PATH}" ]] || die "CLI not executable: ${CLI_PATH}"
 else
@@ -171,7 +191,7 @@ defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.gemma4.loadedModel" -str
 open -gj "${APP_PATH}"
 
 for _ in {1..20}; do
-  PID="$(pgrep -x TypeWhisper | head -n 1 || true)"
+  PID="$(find_typewhisper_pid)"
   if [[ -n "${PID}" ]]; then
     break
   fi
@@ -227,24 +247,72 @@ case "${TYPEWHISPER_CLI_DEV_MODE:-}" in
   *) die "TYPEWHISPER_CLI_DEV_MODE must be 1/true/yes or 0/false/no." ;;
 esac
 
-"${CLI_PATH}" "${CLI_DISCOVERY_ARGS[@]}" --json transcribe "${AUDIO_WAV}" \
-  --workflow "${WORKFLOW_NAME}" \
-  --engine "${ENGINE}" \
-  --model "${MODEL}" \
-  --await-download \
-  --workflow-provider "${WORKFLOW_PROVIDER}" \
-  --workflow-model "${WORKFLOW_MODEL}" > "${OUTPUT_JSON}"
+for iteration in $(seq 1 "${SMOKE_ITERATIONS}"); do
+  iteration_output="${TMP_DIR}/output-${iteration}.json"
+  "${CLI_PATH}" "${CLI_DISCOVERY_ARGS[@]}" --json transcribe "${AUDIO_WAV}" \
+    --workflow "${WORKFLOW_NAME}" \
+    --engine "${ENGINE}" \
+    --model "${MODEL}" \
+    --await-download \
+    --workflow-provider "${WORKFLOW_PROVIDER}" \
+    --workflow-model "${WORKFLOW_MODEL}" > "${iteration_output}"
 
-jq -e '.text | strings | length > 0' "${OUTPUT_JSON}" >/dev/null
-jq -e '.source_text | strings | length > 0' "${OUTPUT_JSON}" >/dev/null
-jq -e '.workflow_name == "'"${WORKFLOW_NAME}"'"' "${OUTPUT_JSON}" >/dev/null
-jq -e '.engine == "'"${ENGINE}"'"' "${OUTPUT_JSON}" >/dev/null
+  jq -e '.text | strings | length > 0' "${iteration_output}" >/dev/null
+  jq -e '.source_text | strings | length > 0' "${iteration_output}" >/dev/null
+  jq -e '.workflow_name == "'"${WORKFLOW_NAME}"'"' "${iteration_output}" >/dev/null
+  jq -e '.workflow_provider == "'"${WORKFLOW_PROVIDER}"'"' "${iteration_output}" >/dev/null
+  jq -e '.workflow_model == "'"${WORKFLOW_MODEL}"'"' "${iteration_output}" >/dev/null
+  jq -e '.engine == "'"${ENGINE}"'"' "${iteration_output}" >/dev/null
+  cp "${iteration_output}" "${OUTPUT_JSON}"
+
+  if [[ "${iteration}" == "1" && -n "${PID}" ]]; then
+    RSS_START_KB="$(rss_kb_for_pid "${PID}")"
+  fi
+done
+
+if [[ -n "${PID}" ]]; then
+  RSS_END_KB="$(rss_kb_for_pid "${PID}")"
+  if [[ -n "${MAX_RSS_DELTA_KB}" && -n "${RSS_START_KB}" && -n "${RSS_END_KB}" ]]; then
+    rss_delta=$((RSS_END_KB - RSS_START_KB))
+    if (( rss_delta > MAX_RSS_DELTA_KB )); then
+      die "RSS grew by ${rss_delta} KB, above TYPEWHISPER_MAX_RSS_DELTA_KB=${MAX_RSS_DELTA_KB}."
+    fi
+  fi
+fi
 
 if [[ -n "${PID}" ]]; then
   ps -o pid,rss,command -p "${PID}" | tee "${RSS_OUTPUT}"
 fi
 
-log show --last 10m --predicate 'process == "TypeWhisper"' --style compact > "${LOG_OUTPUT}" 2>/dev/null || true
+log show --last "${LOG_LOOKBACK}" --predicate 'process == "TypeWhisper"' --style compact > "${LOG_OUTPUT}" 2>/dev/null || true
+if rg -i 'crash|uncaught exception|fatal error|EXC_BAD|EXC_CRASH|segmentation fault' "${LOG_OUTPUT}" >/dev/null; then
+  die "Crash-like log entry found in ${LOG_OUTPUT}."
+fi
+
+jq -n \
+  --arg app_path "${APP_PATH}" \
+  --arg cli_path "${CLI_PATH}" \
+  --arg workflow "${WORKFLOW_NAME}" \
+  --arg engine "${ENGINE}" \
+  --arg model "${MODEL}" \
+  --arg workflow_provider "${WORKFLOW_PROVIDER}" \
+  --arg workflow_model "${WORKFLOW_MODEL}" \
+  --arg iterations "${SMOKE_ITERATIONS}" \
+  --arg rss_start_kb "${RSS_START_KB}" \
+  --arg rss_end_kb "${RSS_END_KB}" \
+  '{
+    app_path: $app_path,
+    cli_path: $cli_path,
+    workflow: $workflow,
+    engine: $engine,
+    model: $model,
+    workflow_provider: $workflow_provider,
+    workflow_model: $workflow_model,
+    iterations: ($iterations | tonumber),
+    rss_start_kb: (if $rss_start_kb == "" then null else ($rss_start_kb | tonumber) end),
+    rss_end_kb: (if $rss_end_kb == "" then null else ($rss_end_kb | tonumber) end)
+  }' > "${SUMMARY_OUTPUT}"
 
 echo "Hidden workflow smoke passed."
+cat "${SUMMARY_OUTPUT}"
 cat "${OUTPUT_JSON}"

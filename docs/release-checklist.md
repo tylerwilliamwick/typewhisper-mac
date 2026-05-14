@@ -36,7 +36,7 @@
 - First dictation
 - File transcription
 - Workflow prompt action
-- Hidden app workflow smoke: run `scripts/smoke_hidden_workflow.sh` and save JSON, RSS, and log artifacts. This verifies hidden AppKit launch, not daemon mode.
+- Hidden app workflow smoke: run `scripts/smoke_hidden_workflow.sh` and save JSON, RSS, summary, and log artifacts. This verifies hidden AppKit launch, not daemon mode. For repeated workflow/memory/log audit, run with `TYPEWHISPER_SMOKE_ITERATIONS=10 TYPEWHISPER_MAX_RSS_DELTA_KB=200000`.
 - Workflow setup step (cross-tab navigation)
 - History edit/export
 - Post-processing transparency in history and indicators
