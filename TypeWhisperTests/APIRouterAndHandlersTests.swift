@@ -1528,6 +1528,39 @@ final class APIRouterAndHandlersTests: XCTestCase {
     }
 
     @MainActor
+    func testWorkflowProcessRejectsAppleIntelligenceModelOverride() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory)
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "Apple Intelligence Override",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+        ))
+
+        let response = try await XCTUnwrap(context?.router).route(HTTPRequest(
+            method: "POST",
+            path: "/v1/workflows/process",
+            queryParams: [:],
+            headers: ["content-type": "application/json"],
+            body: try JSONSerialization.data(withJSONObject: [
+                "workflow_id": workflow.id.uuidString,
+                "text": "Original text",
+                "provider": PromptProcessingService.appleIntelligenceId,
+                "model": "ignored-model"
+            ])
+        ))
+
+        XCTAssertEqual(response.status, 400)
+    }
+
+    @MainActor
     func testWorkflowProcessAppleTranslateReturnsNullProviderAndModelWithoutLLM() async throws {
         let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
         var context: APIContext?

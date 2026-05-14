@@ -889,6 +889,7 @@ final class APIHandlers: @unchecked Sendable {
     private struct ResolvedLLMProvider {
         let providerName: String
         let supportedModels: [PluginModelInfo]
+        let acceptsModelOverride: Bool
     }
 
     private enum WorkflowLLMOverrideError: Error {
@@ -1059,6 +1060,9 @@ final class APIHandlers: @unchecked Sendable {
         }
 
         if let effectiveModel {
+            guard provider.acceptsModelOverride else {
+                throw WorkflowLLMOverrideError.unsupportedModel
+            }
             let models = provider.supportedModels
             if !models.isEmpty,
                !models.contains(where: { $0.id == effectiveModel }) {
@@ -1072,14 +1076,22 @@ final class APIHandlers: @unchecked Sendable {
     @MainActor
     private func resolvedLLMProvider(for providerInput: String) -> ResolvedLLMProvider? {
         if providerInput == PromptProcessingService.appleIntelligenceId {
-            return ResolvedLLMProvider(providerName: providerInput, supportedModels: [])
+            return ResolvedLLMProvider(
+                providerName: providerInput,
+                supportedModels: [],
+                acceptsModelOverride: false
+            )
         }
 
         for loadedPlugin in PluginManager.shared.loadedPlugins where loadedPlugin.isEnabled {
             guard let provider = loadedPlugin.instance as? any LLMProviderPlugin else { continue }
             if loadedPlugin.manifest.id == providerInput ||
                 provider.providerName.caseInsensitiveCompare(providerInput) == .orderedSame {
-                return ResolvedLLMProvider(providerName: provider.providerName, supportedModels: provider.supportedModels)
+                return ResolvedLLMProvider(
+                    providerName: provider.providerName,
+                    supportedModels: provider.supportedModels,
+                    acceptsModelOverride: true
+                )
             }
         }
 
