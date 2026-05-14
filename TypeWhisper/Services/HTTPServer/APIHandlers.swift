@@ -842,6 +842,35 @@ final class APIHandlers: @unchecked Sendable {
         let provider: String?
         let model: String?
         let processing_time: Double
+
+        enum CodingKeys: String, CodingKey {
+            case text
+            case source_text
+            case workflow_id
+            case workflow_name
+            case provider
+            case model
+            case processing_time
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(text, forKey: .text)
+            try container.encode(source_text, forKey: .source_text)
+            try container.encode(workflow_id, forKey: .workflow_id)
+            try container.encode(workflow_name, forKey: .workflow_name)
+            if let provider {
+                try container.encode(provider, forKey: .provider)
+            } else {
+                try container.encodeNil(forKey: .provider)
+            }
+            if let model {
+                try container.encode(model, forKey: .model)
+            } else {
+                try container.encodeNil(forKey: .model)
+            }
+            try container.encode(processing_time, forKey: .processing_time)
+        }
     }
 
     private enum WorkflowResolveError: Error {
@@ -918,14 +947,18 @@ final class APIHandlers: @unchecked Sendable {
         }
 
         let llmResolution: WorkflowLLMResolution
-        do {
-            llmResolution = try resolveLLMOverrides(for: workflow, payload: payload)
-        } catch WorkflowLLMOverrideError.unknownProvider {
-            return .error(status: 400, message: "Unknown provider")
-        } catch WorkflowLLMOverrideError.unsupportedModel {
-            return .error(status: 400, message: "Model is not supported by provider")
-        } catch {
-            return .error(status: 500, message: "Workflow override resolution failed")
+        if workflow.usesAppleTranslate {
+            llmResolution = WorkflowLLMResolution(provider: nil, model: nil)
+        } else {
+            do {
+                llmResolution = try resolveLLMOverrides(for: workflow, payload: payload)
+            } catch WorkflowLLMOverrideError.unknownProvider {
+                return .error(status: 400, message: "Unknown provider")
+            } catch WorkflowLLMOverrideError.unsupportedModel {
+                return .error(status: 400, message: "Model is not supported by provider")
+            } catch {
+                return .error(status: 500, message: "Workflow override resolution failed")
+            }
         }
 
         let start = Date()
@@ -1016,8 +1049,8 @@ final class APIHandlers: @unchecked Sendable {
         let effectiveProvider = requestedProvider ?? workflowProvider
         let effectiveModel = requestedModel ?? workflowModel
 
-        guard requestedProvider != nil || requestedModel != nil else {
-            return WorkflowLLMResolution(provider: effectiveProvider, model: effectiveModel)
+        guard effectiveProvider != nil || effectiveModel != nil else {
+            return WorkflowLLMResolution(provider: nil, model: nil)
         }
 
         guard let providerInput = effectiveProvider,
