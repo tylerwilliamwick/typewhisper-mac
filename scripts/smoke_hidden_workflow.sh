@@ -61,6 +61,8 @@ DISCOVERY_FILE="${SUPPORT_DIR}/api-discovery.json"
 PORT_FILE="${SUPPORT_DIR}/api-port"
 TMP_DIR="$(mktemp -d /tmp/typewhisper-hidden-workflow.XXXXXX)"
 PREF_BACKUP="${TMP_DIR}/prefs.plist"
+DISCOVERY_BACKUP="${TMP_DIR}/api-discovery.json"
+PORT_BACKUP="${TMP_DIR}/api-port"
 AUDIO_AIFF="${TMP_DIR}/smoke.aiff"
 AUDIO_WAV="${TMP_DIR}/smoke.wav"
 OUTPUT_JSON="${TMP_DIR}/output.json"
@@ -68,6 +70,8 @@ RSS_OUTPUT="${TMP_DIR}/rss.txt"
 LOG_OUTPUT="${TMP_DIR}/typewhisper.log"
 PREF_EXPORTED=0
 PREF_DOMAIN_EXISTED=0
+DISCOVERY_FILE_EXISTED=0
+PORT_FILE_EXISTED=0
 
 require_command() {
   command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
@@ -90,7 +94,19 @@ cleanup() {
     echo "WARNING: Pref backup unavailable; leaving ${PREF_DOMAIN} as-is." >&2
   fi
 
-  rm -f "${DISCOVERY_FILE}" "${PORT_FILE}" >/dev/null 2>&1 || true
+  if [[ "${DISCOVERY_FILE_EXISTED}" == "1" ]]; then
+    mkdir -p "$(dirname "${DISCOVERY_FILE}")"
+    cp "${DISCOVERY_BACKUP}" "${DISCOVERY_FILE}" >/dev/null 2>&1 || true
+  else
+    rm -f "${DISCOVERY_FILE}" >/dev/null 2>&1 || true
+  fi
+
+  if [[ "${PORT_FILE_EXISTED}" == "1" ]]; then
+    mkdir -p "$(dirname "${PORT_FILE}")"
+    cp "${PORT_BACKUP}" "${PORT_FILE}" >/dev/null 2>&1 || true
+  else
+    rm -f "${PORT_FILE}" >/dev/null 2>&1 || true
+  fi
 
   echo "Hidden app smoke artifacts: ${TMP_DIR}"
   exit "${status}"
@@ -114,6 +130,15 @@ else
 fi
 
 mkdir -p "${SUPPORT_DIR}"
+
+if [[ -f "${DISCOVERY_FILE}" ]]; then
+  cp "${DISCOVERY_FILE}" "${DISCOVERY_BACKUP}"
+  DISCOVERY_FILE_EXISTED=1
+fi
+if [[ -f "${PORT_FILE}" ]]; then
+  cp "${PORT_FILE}" "${PORT_BACKUP}"
+  PORT_FILE_EXISTED=1
+fi
 rm -f "${DISCOVERY_FILE}" "${PORT_FILE}"
 
 if defaults read "${PREF_DOMAIN}" >/dev/null 2>&1; then
