@@ -210,8 +210,8 @@ for _ in {1..30}; do
 done
 [[ "${STATUS_READY}" == "1" ]] || die "API status did not become ready on 127.0.0.1:${PORT}"
 
-say -o "${AUDIO_AIFF}" --data-format=LEI16@16000 "TypeWhisper smoke test."
-ffmpeg -y -hide_banner -loglevel error -i "${AUDIO_AIFF}" "${AUDIO_WAV}"
+say -o "${AUDIO_AIFF}" "TypeWhisper smoke test."
+ffmpeg -y -hide_banner -loglevel error -i "${AUDIO_AIFF}" -ar 16000 -ac 1 "${AUDIO_WAV}"
 
 CLI_DISCOVERY_ARGS=()
 case "${TYPEWHISPER_CLI_DEV_MODE:-}" in
