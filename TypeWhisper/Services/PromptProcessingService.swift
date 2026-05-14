@@ -163,6 +163,7 @@ class PromptProcessingService: ObservableObject {
             providerOverride: providerOverride,
             cloudModelOverride: cloudModelOverride,
             temperatureDirective: .inheritProviderSetting,
+            useDefaultCloudModelWhenOverrideMissing: true,
             skipMemoryInjection: skipMemoryInjection
         )
     }
@@ -174,6 +175,7 @@ class PromptProcessingService: ObservableObject {
             providerOverride: behavior.providerId,
             cloudModelOverride: behavior.cloudModel,
             temperatureDirective: behavior.temperatureDirective,
+            useDefaultCloudModelWhenOverrideMissing: true,
             skipMemoryInjection: true
         )
     }
@@ -191,6 +193,7 @@ class PromptProcessingService: ObservableObject {
         providerOverride: String? = nil,
         cloudModelOverride: String? = nil,
         temperatureDirective: PluginLLMTemperatureDirective = .inheritProviderSetting,
+        useDefaultCloudModelWhenOverrideMissing: Bool = true,
         skipMemoryInjection: Bool = false
     ) async throws -> String {
         let totalStart = ContinuousClock.now
@@ -245,11 +248,16 @@ class PromptProcessingService: ObservableObject {
 
         normalizeSelectedCloudModelIfNeeded(for: effectiveId)
         let requestedModel = cloudModelOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let model = resolvedModelId(
-            for: effectiveId,
-            requestedModel: requestedModel?.isEmpty == false ? requestedModel : nil,
-            persistGlobalSelection: false
-        )
+        let normalizedRequestedModel = requestedModel?.isEmpty == false ? requestedModel : nil
+        let model: String? = if normalizedRequestedModel != nil || useDefaultCloudModelWhenOverrideMissing {
+            resolvedModelId(
+                for: effectiveId,
+                requestedModel: normalizedRequestedModel,
+                persistGlobalSelection: false
+            )
+        } else {
+            nil
+        }
         let shouldAutoUnloadAfterProcessing = Self.requiresProcessActivityBudget(for: plugin)
         defer {
             if shouldAutoUnloadAfterProcessing {

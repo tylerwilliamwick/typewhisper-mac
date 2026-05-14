@@ -36,6 +36,7 @@ final class APIRouterAndHandlersTests: XCTestCase {
         var unavailableReason: String?
         var processError: Error?
         var restoreMakesAvailable = false
+        var processDelayNanoseconds: UInt64 = 0
         nonisolated(unsafe) private var _lastSystemPrompt: String?
         nonisolated(unsafe) private var _lastUserText: String?
         nonisolated(unsafe) private var _lastRequestedModel: String?
@@ -83,6 +84,9 @@ final class APIRouterAndHandlersTests: XCTestCase {
                 _lastUserText = userText
                 _lastRequestedModel = model
             }
+            if processDelayNanoseconds > 0 {
+                try await Task.sleep(nanoseconds: processDelayNanoseconds)
+            }
             if let processError {
                 throw processError
             }
@@ -100,6 +104,9 @@ final class APIRouterAndHandlersTests: XCTestCase {
                 _lastUserText = userText
                 _lastRequestedModel = model
                 _lastTemperatureDirective = temperatureDirective
+            }
+            if processDelayNanoseconds > 0 {
+                try await Task.sleep(nanoseconds: processDelayNanoseconds)
             }
             if let processError {
                 throw processError
@@ -1856,6 +1863,7 @@ final class APIRouterAndHandlersTests: XCTestCase {
         XCTAssertEqual(MockTranscriptionPlugin.lastPrompt, "TypeWhisper, WhisperKit")
     }
 
+    @MainActor
     func testTranscribeEndpointMultipartAppliesWorkflowWhenRequested() async throws {
         let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
         var context: APIContext?
@@ -1869,29 +1877,28 @@ final class APIRouterAndHandlersTests: XCTestCase {
         plugin.configuredProviderName = "com.typewhisper.mock.llm"
         plugin.models = [PluginModelInfo(id: "mock-model", displayName: "Mock Model")]
         plugin.responseText = "workflow multipart text"
-        let (apiContext, workflowId) = try await MainActor.run {
-            let apiContext = Self.makeAPIContext(appSupportDirectory: appSupportDirectory, withMockTranscriptionPlugin: true)
-            PluginManager.shared.loadedPlugins.append(LoadedPlugin(
-                manifest: PluginManifest(
-                    id: "com.typewhisper.mock.llm",
-                    name: "Mock LLM",
-                    version: "1.0.0",
-                    principalClass: "APIRouterMockLLMProviderPlugin"
-                ),
-                instance: plugin,
-                bundle: Bundle.main,
-                sourceURL: appSupportDirectory,
-                isEnabled: true
-            ))
-            let workflow = try XCTUnwrap(apiContext.workflowService.addWorkflow(
-                name: "Multipart Rewrite",
-                template: .custom,
-                trigger: .manual(),
-                behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
-            ))
-            return (apiContext, workflow.id.uuidString)
-        }
-        context = apiContext
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory, withMockTranscriptionPlugin: true)
+        let originalLoadedPlugins = Self.preserveLoadedPlugins()
+        defer { Self.restoreLoadedPlugins(originalLoadedPlugins) }
+        PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+            manifest: PluginManifest(
+                id: "com.typewhisper.mock.llm",
+                name: "Mock LLM",
+                version: "1.0.0",
+                principalClass: "APIRouterMockLLMProviderPlugin"
+            ),
+            instance: plugin,
+            bundle: Bundle.main,
+            sourceURL: appSupportDirectory,
+            isEnabled: true
+        ))
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "Multipart Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+        ))
+        let workflowId = workflow.id.uuidString
 
         let router = try XCTUnwrap(context?.router)
         let wavData = WavEncoder.encode(Array(repeating: Float(0), count: 1600))
@@ -1934,6 +1941,7 @@ final class APIRouterAndHandlersTests: XCTestCase {
         XCTAssertEqual(plugin.lastUserText, "transcribed")
     }
 
+    @MainActor
     func testTranscribeEndpointRawBodyAppliesWorkflowHeadersWhenRequested() async throws {
         let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
         var context: APIContext?
@@ -1947,29 +1955,28 @@ final class APIRouterAndHandlersTests: XCTestCase {
         plugin.configuredProviderName = "com.typewhisper.mock.llm"
         plugin.models = [PluginModelInfo(id: "mock-model", displayName: "Mock Model")]
         plugin.responseText = "workflow raw-body text"
-        let (apiContext, workflowId) = try await MainActor.run {
-            let apiContext = Self.makeAPIContext(appSupportDirectory: appSupportDirectory, withMockTranscriptionPlugin: true)
-            PluginManager.shared.loadedPlugins.append(LoadedPlugin(
-                manifest: PluginManifest(
-                    id: "com.typewhisper.mock.llm",
-                    name: "Mock LLM",
-                    version: "1.0.0",
-                    principalClass: "APIRouterMockLLMProviderPlugin"
-                ),
-                instance: plugin,
-                bundle: Bundle.main,
-                sourceURL: appSupportDirectory,
-                isEnabled: true
-            ))
-            let workflow = try XCTUnwrap(apiContext.workflowService.addWorkflow(
-                name: "Raw Rewrite",
-                template: .custom,
-                trigger: .manual(),
-                behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
-            ))
-            return (apiContext, workflow.id.uuidString)
-        }
-        context = apiContext
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory, withMockTranscriptionPlugin: true)
+        let originalLoadedPlugins = Self.preserveLoadedPlugins()
+        defer { Self.restoreLoadedPlugins(originalLoadedPlugins) }
+        PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+            manifest: PluginManifest(
+                id: "com.typewhisper.mock.llm",
+                name: "Mock LLM",
+                version: "1.0.0",
+                principalClass: "APIRouterMockLLMProviderPlugin"
+            ),
+            instance: plugin,
+            bundle: Bundle.main,
+            sourceURL: appSupportDirectory,
+            isEnabled: true
+        ))
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "Raw Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+        ))
+        let workflowId = workflow.id.uuidString
 
         let response = try Self.jsonObject(await XCTUnwrap(context?.router).route(
             HTTPRequest(
@@ -2226,6 +2233,7 @@ final class APIRouterAndHandlersTests: XCTestCase {
         XCTAssertNil(MockTranscriptionPlugin.lastLanguageSelection.requestedLanguage)
     }
 
+    @MainActor
     func testTranscribeLocalFileEndpointAppliesWorkflowWhenRequested() async throws {
         let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
         let audioDirectory = try TestSupport.makeTemporaryDirectory()
@@ -2241,29 +2249,28 @@ final class APIRouterAndHandlersTests: XCTestCase {
         plugin.configuredProviderName = "com.typewhisper.mock.llm"
         plugin.models = [PluginModelInfo(id: "mock-model", displayName: "Mock Model")]
         plugin.responseText = "workflow local-file text"
-        let (apiContext, workflowId) = try await MainActor.run {
-            let apiContext = Self.makeAPIContext(appSupportDirectory: appSupportDirectory, withMockTranscriptionPlugin: true)
-            PluginManager.shared.loadedPlugins.append(LoadedPlugin(
-                manifest: PluginManifest(
-                    id: "com.typewhisper.mock.llm",
-                    name: "Mock LLM",
-                    version: "1.0.0",
-                    principalClass: "APIRouterMockLLMProviderPlugin"
-                ),
-                instance: plugin,
-                bundle: Bundle.main,
-                sourceURL: appSupportDirectory,
-                isEnabled: true
-            ))
-            let workflow = try XCTUnwrap(apiContext.workflowService.addWorkflow(
-                name: "Local Rewrite",
-                template: .custom,
-                trigger: .manual(),
-                behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
-            ))
-            return (apiContext, workflow.id.uuidString)
-        }
-        context = apiContext
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory, withMockTranscriptionPlugin: true)
+        let originalLoadedPlugins = Self.preserveLoadedPlugins()
+        defer { Self.restoreLoadedPlugins(originalLoadedPlugins) }
+        PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+            manifest: PluginManifest(
+                id: "com.typewhisper.mock.llm",
+                name: "Mock LLM",
+                version: "1.0.0",
+                principalClass: "APIRouterMockLLMProviderPlugin"
+            ),
+            instance: plugin,
+            bundle: Bundle.main,
+            sourceURL: appSupportDirectory,
+            isEnabled: true
+        ))
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "Local Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+        ))
+        let workflowId = workflow.id.uuidString
 
         let fileURL = audioDirectory.appendingPathComponent("workflow.wav")
         try WavEncoder.encode(Array(repeating: Float(0), count: 1600)).write(to: fileURL)
@@ -2293,6 +2300,129 @@ final class APIRouterAndHandlersTests: XCTestCase {
         XCTAssertEqual(response["engine"] as? String, "mock")
         XCTAssertEqual(response["model"] as? String, "tiny")
         XCTAssertEqual(plugin.lastUserText, "transcribed")
+    }
+
+    @MainActor
+    func testTranscribeLocalFileWorkflowProcessingTimeIncludesWorkflowDuration() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        let audioDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+            TestSupport.remove(audioDirectory)
+        }
+
+        MockTranscriptionPlugin.reset()
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "com.typewhisper.mock.llm"
+        plugin.models = [PluginModelInfo(id: "mock-model", displayName: "Mock Model")]
+        plugin.responseText = "workflow delayed text"
+        plugin.processDelayNanoseconds = 150_000_000
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory, withMockTranscriptionPlugin: true)
+        let originalLoadedPlugins = Self.preserveLoadedPlugins()
+        defer { Self.restoreLoadedPlugins(originalLoadedPlugins) }
+        PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+            manifest: PluginManifest(
+                id: "com.typewhisper.mock.llm",
+                name: "Mock LLM",
+                version: "1.0.0",
+                principalClass: "APIRouterMockLLMProviderPlugin"
+            ),
+            instance: plugin,
+            bundle: Bundle.main,
+            sourceURL: appSupportDirectory,
+            isEnabled: true
+        ))
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "Delayed Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+        ))
+
+        let fileURL = audioDirectory.appendingPathComponent("workflow-delayed.wav")
+        try WavEncoder.encode(Array(repeating: Float(0), count: 1600)).write(to: fileURL)
+
+        let response = try Self.jsonObject(await XCTUnwrap(context?.router).route(
+            HTTPRequest(
+                method: "POST",
+                path: "/v1/transcribe/local-file",
+                queryParams: [:],
+                headers: ["content-type": "application/json"],
+                body: try JSONSerialization.data(withJSONObject: [
+                    "path": fileURL.path,
+                    "workflow_id": workflow.id.uuidString,
+                    "workflow_provider": "com.typewhisper.mock.llm",
+                    "workflow_model": "mock-model",
+                ])
+            )
+        ))
+
+        XCTAssertEqual(response["text"] as? String, "workflow delayed text")
+        XCTAssertGreaterThan(try XCTUnwrap(response["processing_time"] as? Double), 0.1)
+    }
+
+    @MainActor
+    func testTranscribeLocalFileWorkflowModelOmittedWhenNoModelOverrideOrDefault() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        let audioDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+            TestSupport.remove(audioDirectory)
+        }
+
+        MockTranscriptionPlugin.reset()
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "com.typewhisper.mock.llm"
+        plugin.models = [PluginModelInfo(id: "mock-model", displayName: "Mock Model")]
+        plugin.responseText = "workflow model omitted text"
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory, withMockTranscriptionPlugin: true)
+        context?.workflowService.defaultProviderId = ""
+        context?.workflowService.defaultCloudModel = ""
+        let originalLoadedPlugins = Self.preserveLoadedPlugins()
+        defer { Self.restoreLoadedPlugins(originalLoadedPlugins) }
+        PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+            manifest: PluginManifest(
+                id: "com.typewhisper.mock.llm",
+                name: "Mock LLM",
+                version: "1.0.0",
+                principalClass: "APIRouterMockLLMProviderPlugin"
+            ),
+            instance: plugin,
+            bundle: Bundle.main,
+            sourceURL: appSupportDirectory,
+            isEnabled: true
+        ))
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "Model Omitted Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+        ))
+
+        let fileURL = audioDirectory.appendingPathComponent("workflow-model-omitted.wav")
+        try WavEncoder.encode(Array(repeating: Float(0), count: 1600)).write(to: fileURL)
+
+        let response = try Self.jsonObject(await XCTUnwrap(context?.router).route(
+            HTTPRequest(
+                method: "POST",
+                path: "/v1/transcribe/local-file",
+                queryParams: [:],
+                headers: ["content-type": "application/json"],
+                body: try JSONSerialization.data(withJSONObject: [
+                    "path": fileURL.path,
+                    "workflow_id": workflow.id.uuidString,
+                    "workflow_provider": "com.typewhisper.mock.llm",
+                ])
+            )
+        ))
+
+        XCTAssertEqual(response["text"] as? String, "workflow model omitted text")
+        XCTAssertNil(response["workflow_model"])
+        XCTAssertNil(plugin.lastRequestedModel)
     }
 
     func testTranscribeLocalFileEndpointUsesLanguageHintsAndEngineModelOverrides() async throws {

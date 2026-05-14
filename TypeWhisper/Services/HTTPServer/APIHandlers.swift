@@ -390,6 +390,7 @@ final class APIHandlers: @unchecked Sendable {
             } else {
                 workflowResult = nil
             }
+            let totalProcessingTime = result.processingTime + (workflowResult?.processingTime ?? 0)
 
             if options.responseFormat == "verbose_json" {
                 struct SegmentEntry: Encodable {
@@ -451,7 +452,7 @@ final class APIHandlers: @unchecked Sendable {
                     workflow_model: workflowResult?.model,
                     language: result.detectedLanguage,
                     duration: result.duration,
-                    processing_time: result.processingTime,
+                    processing_time: totalProcessingTime,
                     engine: result.engineUsed,
                     model: modelId,
                     segments: segments
@@ -480,7 +481,7 @@ final class APIHandlers: @unchecked Sendable {
                     workflow_model: workflowResult?.model,
                     language: result.detectedLanguage,
                     duration: result.duration,
-                    processing_time: result.processingTime,
+                    processing_time: totalProcessingTime,
                     engine: result.engineUsed,
                     model: modelId
                 ))
@@ -1143,8 +1144,8 @@ final class APIHandlers: @unchecked Sendable {
     private func resolveLLMOverrides(for workflow: Workflow, payload: WorkflowProcessRequest) throws -> WorkflowLLMResolution {
         let requestedProvider = cleaned(payload.provider)
         let requestedModel = cleaned(payload.model)
-        let workflowProvider = cleaned(workflowService.llmProviderId(for: workflow))
-        let workflowModel = cleaned(workflowService.llmCloudModel(for: workflow))
+        let workflowProvider = cleaned(workflow.behavior.providerId)
+        let workflowModel = cleaned(workflow.behavior.cloudModel)
         let effectiveProvider = requestedProvider ?? workflowProvider
         let effectiveModel = requestedModel ?? workflowModel
 

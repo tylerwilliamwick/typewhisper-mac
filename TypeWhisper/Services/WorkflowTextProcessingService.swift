@@ -49,6 +49,7 @@ struct WorkflowTextProcessingService {
                 providerOverride: providerId,
                 cloudModelOverride: cloudModel,
                 temperatureDirective: temperatureDirective,
+                useDefaultCloudModelWhenOverrideMissing: false,
                 skipMemoryInjection: true
             )
         }
