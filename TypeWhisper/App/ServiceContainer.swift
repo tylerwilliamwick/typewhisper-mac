@@ -25,6 +25,7 @@ final class ServiceContainer: ObservableObject {
     let audioDeviceService: AudioDeviceService
     let promptActionService: PromptActionService
     let promptProcessingService: PromptProcessingService
+    let workflowTextProcessingService: WorkflowTextProcessingService
     let pluginManager: PluginManager
     let pluginRegistryService: PluginRegistryService
     let termPackRegistryService: TermPackRegistryService
@@ -107,6 +108,11 @@ final class ServiceContainer: ObservableObject {
         audioRecorderService = AudioRecorderService()
         promptProcessingService.memoryService = memoryService
         promptProcessingService.modelManagerService = modelManagerService
+        workflowTextProcessingService = WorkflowTextProcessingService(
+            promptProcessingService: promptProcessingService,
+            translationService: translationService,
+            workflowService: workflowService
+        )
         watchFolderService = WatchFolderService(audioFileService: audioFileService, modelManagerService: modelManagerService)
         accessibilityAnnouncementService = AccessibilityAnnouncementService()
         speechFeedbackService = SpeechFeedbackService()
@@ -138,6 +144,7 @@ final class ServiceContainer: ObservableObject {
             audioDeviceService: audioDeviceService,
             promptActionService: promptActionService,
             promptProcessingService: promptProcessingService,
+            workflowTextProcessingService: workflowTextProcessingService,
             appFormatterService: appFormatterService,
             punctuationStrategyResolver: punctuationStrategyResolver,
             speechPunctuationService: SpeechPunctuationService(rulesLoader: punctuationRulesLoader),
@@ -157,6 +164,7 @@ final class ServiceContainer: ObservableObject {
             translationService: translationService,
             historyService: historyService,
             workflowService: workflowService,
+            workflowTextProcessingService: workflowTextProcessingService,
             dictionaryService: dictionaryService,
             dictationViewModel: dictationViewModel
         )

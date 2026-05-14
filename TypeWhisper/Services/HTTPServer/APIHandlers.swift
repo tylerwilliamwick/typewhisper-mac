@@ -9,6 +9,7 @@ final class APIHandlers: @unchecked Sendable {
     private let translationService: AnyObject? // TranslationService (macOS 15+)
     private let historyService: HistoryService
     private let workflowService: WorkflowService
+    private let workflowTextProcessingService: WorkflowTextProcessingService
     private let dictionaryService: DictionaryService
     private let dictationViewModel: DictationViewModel
 
@@ -18,6 +19,7 @@ final class APIHandlers: @unchecked Sendable {
         translationService: AnyObject?,
         historyService: HistoryService,
         workflowService: WorkflowService,
+        workflowTextProcessingService: WorkflowTextProcessingService,
         dictionaryService: DictionaryService,
         dictationViewModel: DictationViewModel
     ) {
@@ -26,6 +28,7 @@ final class APIHandlers: @unchecked Sendable {
         self.translationService = translationService
         self.historyService = historyService
         self.workflowService = workflowService
+        self.workflowTextProcessingService = workflowTextProcessingService
         self.dictionaryService = dictionaryService
         self.dictationViewModel = dictationViewModel
     }
@@ -41,6 +44,7 @@ final class APIHandlers: @unchecked Sendable {
         router.register("PUT", "/v1/rules/toggle", handler: handleToggleRule)
         router.register("GET", "/v1/profiles", handler: handleGetRules)
         router.register("PUT", "/v1/profiles/toggle", handler: handleToggleRule)
+        router.register("POST", "/v1/workflows/process", handler: handleProcessWorkflow)
         router.register("POST", "/v1/dictation/start", handler: handleStartDictation)
         router.register("POST", "/v1/dictation/stop", handler: handleStopDictation)
         router.register("GET", "/v1/dictation/status", handler: handleDictationStatus)
@@ -816,6 +820,144 @@ final class APIHandlers: @unchecked Sendable {
                 is_enabled: workflow.isEnabled
             ))
         }
+    }
+
+    // MARK: - POST /v1/workflows/process
+
+    private struct WorkflowProcessRequest: Decodable {
+        let workflow_id: String?
+        let workflow: String?
+        let text: String?
+        let detected_language: String?
+        let provider: String?
+        let model: String?
+    }
+
+    private struct WorkflowProcessResponse: Encodable {
+        let text: String
+        let source_text: String
+        let workflow_id: String
+        let workflow_name: String
+        let provider: String?
+        let model: String?
+        let processing_time: Double
+    }
+
+    private enum WorkflowResolveError: Error {
+        case missingSelector
+        case notFound
+        case ambiguous
+    }
+
+    private func handleProcessWorkflow(_ request: HTTPRequest) async -> HTTPResponse {
+        guard !request.body.isEmpty else {
+            return .error(status: 400, message: "Missing JSON body")
+        }
+
+        let payload: WorkflowProcessRequest
+        do {
+            payload = try JSONDecoder().decode(WorkflowProcessRequest.self, from: request.body)
+        } catch {
+            return .error(status: 400, message: "Invalid JSON body")
+        }
+
+        return await processWorkflowRequest(payload)
+    }
+
+    @MainActor
+    private func processWorkflowRequest(_ payload: WorkflowProcessRequest) async -> HTTPResponse {
+        guard let sourceText = payload.text,
+              !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .error(status: 400, message: "Missing text")
+        }
+
+        let workflow: Workflow
+        do {
+            workflow = try resolveWorkflow(selector: workflowSelector(from: payload))
+        } catch WorkflowResolveError.missingSelector {
+            return .error(status: 400, message: "Missing workflow selector")
+        } catch WorkflowResolveError.ambiguous {
+            return .error(status: 400, message: "Ambiguous workflow selector")
+        } catch WorkflowResolveError.notFound {
+            return .error(status: 404, message: "Workflow not found")
+        } catch {
+            return .error(status: 500, message: "Workflow resolution failed")
+        }
+
+        guard workflow.isEnabled else {
+            return .error(status: 409, message: "Workflow is disabled")
+        }
+
+        guard workflowTextProcessingService.canProcess(
+            workflow: workflow,
+            detectedLanguage: payload.detected_language
+        ) else {
+            return .error(status: 409, message: "Workflow is not processable")
+        }
+
+        let provider = payload.provider ?? workflowService.llmProviderId(for: workflow)
+        let model = payload.model ?? workflowService.llmCloudModel(for: workflow)
+        let start = Date()
+
+        do {
+            let processedText = try await workflowTextProcessingService.process(
+                workflow: workflow,
+                text: sourceText,
+                detectedLanguage: payload.detected_language,
+                providerOverride: payload.provider,
+                cloudModelOverride: payload.model
+            )
+
+            return .json(WorkflowProcessResponse(
+                text: processedText,
+                source_text: sourceText,
+                workflow_id: workflow.id.uuidString,
+                workflow_name: workflow.name,
+                provider: provider,
+                model: model,
+                processing_time: Date().timeIntervalSince(start)
+            ))
+        } catch {
+            return .error(status: 500, message: "Workflow processing failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func workflowSelector(from payload: WorkflowProcessRequest) -> String? {
+        let workflowId = payload.workflow_id?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if workflowId?.isEmpty == false {
+            return workflowId
+        }
+
+        let workflowName = payload.workflow?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if workflowName?.isEmpty == false {
+            return workflowName
+        }
+
+        return nil
+    }
+
+    @MainActor
+    private func resolveWorkflow(selector rawSelector: String?) throws -> Workflow {
+        guard let selector = rawSelector?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !selector.isEmpty else {
+            throw WorkflowResolveError.missingSelector
+        }
+
+        if let uuid = UUID(uuidString: selector) {
+            guard let workflow = workflowService.workflow(id: uuid) else {
+                throw WorkflowResolveError.notFound
+            }
+            return workflow
+        }
+
+        let matches = workflowService.workflows.filter { $0.name == selector }
+        guard !matches.isEmpty else {
+            throw WorkflowResolveError.notFound
+        }
+        guard matches.count == 1, let workflow = matches.first else {
+            throw WorkflowResolveError.ambiguous
+        }
+        return workflow
     }
 
     // MARK: - POST /v1/dictation/start

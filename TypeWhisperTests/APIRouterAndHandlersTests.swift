@@ -842,6 +842,179 @@ final class APIRouterAndHandlersTests: XCTestCase {
         XCTAssertEqual((toggledRules["rules"] as? [[String: Any]])?.first?["is_enabled"] as? Bool, false)
     }
 
+    @MainActor
+    func testWorkflowProcessRejectsMissingText() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory)
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "Clean Notes",
+            template: .cleanedText,
+            trigger: .manual()
+        ))
+
+        let response = try await XCTUnwrap(context?.router).route(HTTPRequest(
+            method: "POST",
+            path: "/v1/workflows/process",
+            queryParams: [:],
+            headers: ["content-type": "application/json"],
+            body: try JSONSerialization.data(withJSONObject: ["workflow_id": workflow.id.uuidString])
+        ))
+
+        XCTAssertEqual(response.status, 400)
+    }
+
+    @MainActor
+    func testWorkflowProcessResolvesWorkflowByNameAndUsesOverrides() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory)
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "com.typewhisper.mock.llm"
+        plugin.models = [PluginModelInfo(id: "mock-model", displayName: "Mock Model")]
+        plugin.responseText = "Rewritten text"
+        let manifest = PluginManifest(
+            id: "com.typewhisper.mock.llm",
+            name: "Mock LLM",
+            version: "1.0.0",
+            principalClass: "APIRouterMockLLMProviderPlugin"
+        )
+        PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+            manifest: manifest,
+            instance: plugin,
+            bundle: Bundle.main,
+            sourceURL: appSupportDirectory,
+            isEnabled: true
+        ))
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "Aggressive Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite aggressively."])
+        ))
+
+        let response = try await XCTUnwrap(context?.router).route(HTTPRequest(
+            method: "POST",
+            path: "/v1/workflows/process",
+            queryParams: [:],
+            headers: ["content-type": "application/json"],
+            body: try JSONSerialization.data(withJSONObject: [
+                "workflow": "Aggressive Rewrite",
+                "text": "Original text",
+                "detected_language": "en",
+                "provider": "com.typewhisper.mock.llm",
+                "model": "mock-model"
+            ])
+        ))
+        let json = try Self.jsonObject(response)
+
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(json["text"] as? String, "Rewritten text")
+        XCTAssertEqual(json["source_text"] as? String, "Original text")
+        XCTAssertEqual(json["workflow_id"] as? String, workflow.id.uuidString)
+        XCTAssertEqual(json["workflow_name"] as? String, "Aggressive Rewrite")
+        XCTAssertEqual(json["provider"] as? String, "com.typewhisper.mock.llm")
+        XCTAssertEqual(json["model"] as? String, "mock-model")
+        XCTAssertEqual(plugin.lastUserText, "Original text")
+        XCTAssertEqual(plugin.lastRequestedModel, "mock-model")
+    }
+
+    @MainActor
+    func testWorkflowProcessResolvesWorkflowByUUID() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory)
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "com.typewhisper.mock.llm"
+        plugin.models = [PluginModelInfo(id: "mock-model", displayName: "Mock Model")]
+        plugin.responseText = "Processed by UUID"
+        let manifest = PluginManifest(
+            id: "com.typewhisper.mock.llm",
+            name: "Mock LLM",
+            version: "1.0.0",
+            principalClass: "APIRouterMockLLMProviderPlugin"
+        )
+        PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+            manifest: manifest,
+            instance: plugin,
+            bundle: Bundle.main,
+            sourceURL: appSupportDirectory,
+            isEnabled: true
+        ))
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "UUID Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+        ))
+
+        let response = try await XCTUnwrap(context?.router).route(HTTPRequest(
+            method: "POST",
+            path: "/v1/workflows/process",
+            queryParams: [:],
+            headers: ["content-type": "application/json"],
+            body: try JSONSerialization.data(withJSONObject: [
+                "workflow_id": workflow.id.uuidString,
+                "text": "Original UUID text",
+                "provider": "com.typewhisper.mock.llm",
+                "model": "mock-model"
+            ])
+        ))
+        let json = try Self.jsonObject(response)
+
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(json["text"] as? String, "Processed by UUID")
+        XCTAssertEqual(json["workflow_id"] as? String, workflow.id.uuidString)
+        XCTAssertEqual(plugin.lastUserText, "Original UUID text")
+    }
+
+    @MainActor
+    func testWorkflowProcessRejectsDisabledWorkflow() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory)
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "Disabled Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."]),
+            isEnabled: false
+        ))
+
+        let response = try await XCTUnwrap(context?.router).route(HTTPRequest(
+            method: "POST",
+            path: "/v1/workflows/process",
+            queryParams: [:],
+            headers: ["content-type": "application/json"],
+            body: try JSONSerialization.data(withJSONObject: [
+                "workflow_id": workflow.id.uuidString,
+                "text": "Original text"
+            ])
+        ))
+
+        XCTAssertEqual(response.status, 409)
+    }
+
     func testDictionaryTermsEndpointsReplaceNormalizeAndClearTerms() async throws {
         let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
         var context: APIContext?
@@ -2739,6 +2912,13 @@ final class APIRouterAndHandlersTests: XCTestCase {
         let audioDeviceService = AudioDeviceService()
         let promptActionService = PromptActionService(appSupportDirectory: appSupportDirectory)
         let promptProcessingService = PromptProcessingService()
+        promptProcessingService.modelManagerService = modelManager
+        promptProcessingService.processActivityManager = ProcessActivityManagerSpy()
+        let workflowTextProcessingService = WorkflowTextProcessingService(
+            promptProcessingService: promptProcessingService,
+            translationService: nil,
+            workflowService: workflowService
+        )
         let appFormatterService = AppFormatterService()
         let punctuationProfileStore = DictationPunctuationProfileStore(
             defaults: UserDefaults(suiteName: UUID().uuidString)!,
@@ -2769,6 +2949,7 @@ final class APIRouterAndHandlersTests: XCTestCase {
             audioDeviceService: audioDeviceService,
             promptActionService: promptActionService,
             promptProcessingService: promptProcessingService,
+            workflowTextProcessingService: workflowTextProcessingService,
             appFormatterService: appFormatterService,
             punctuationStrategyResolver: punctuationStrategyResolver,
             speechPunctuationService: SpeechPunctuationService(rulesLoader: punctuationRulesLoader),
@@ -2785,6 +2966,7 @@ final class APIRouterAndHandlersTests: XCTestCase {
             translationService: nil,
             historyService: historyService,
             workflowService: workflowService,
+            workflowTextProcessingService: workflowTextProcessingService,
             dictionaryService: dictionaryService,
             dictationViewModel: dictationViewModel
         )
