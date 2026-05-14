@@ -64,6 +64,31 @@ final class SetupWizardPermissionTests: XCTestCase {
         XCTAssertFalse(action.shouldResetSetupWizardCompleted)
     }
 
+    func testHeadlessLaunchOptionsParseDedicatedAPIMode() throws {
+        let options = try HeadlessLaunchOptions.parse([
+            "/Applications/TypeWhisper.app/Contents/MacOS/TypeWhisper",
+            "--headless-api",
+            "--api-port",
+            "9137",
+            "--api-no-auth"
+        ])
+
+        XCTAssertTrue(options.isHeadlessAPI)
+        XCTAssertEqual(options.port, 9137)
+        XCTAssertFalse(options.requiresAuthentication)
+    }
+
+    func testHeadlessLaunchOptionsRejectInvalidPort() {
+        XCTAssertThrowsError(try HeadlessLaunchOptions.parse([
+            "TypeWhisper",
+            "--headless-api",
+            "--api-port",
+            "99999"
+        ])) { error in
+            XCTAssertEqual(error as? HeadlessLaunchOptions.ParseError, .invalidPort("99999"))
+        }
+    }
+
     private func restore(_ value: Any?, forKey key: String) {
         if let value {
             UserDefaults.standard.set(value, forKey: key)

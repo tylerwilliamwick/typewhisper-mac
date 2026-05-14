@@ -778,6 +778,13 @@ final class APIRouterAndHandlersTests: XCTestCase {
         XCTAssertNil(authenticator.tokenForEnforcedRequests())
     }
 
+    func testLocalAPIAuthenticatorDoesNotReadStoredTokenWhenAuthenticationDisabled() {
+        let authenticator = LocalAPIAuthenticator(initialToken: nil, requiresAuthentication: false)
+
+        XCTAssertNil(authenticator.currentToken())
+        XCTAssertNil(authenticator.tokenForEnforcedRequests())
+    }
+
     func testSerializedResponseOmitsWildcardCORSHeaders() {
         let responseText = String(decoding: HTTPResponse.json(["ok": true]).serialized(), as: UTF8.self)
 

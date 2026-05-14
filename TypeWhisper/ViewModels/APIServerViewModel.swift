@@ -54,7 +54,7 @@ final class APIServerViewModel: ObservableObject {
     func startServer() {
         errorMessage = nil
         do {
-            let apiToken = try apiAuthenticator.loadOrCreateToken()
+            let apiToken = requiresAuthentication ? try apiAuthenticator.loadOrCreateToken() : (apiAuthenticator.currentToken() ?? "")
             try httpServer.start(port: port)
             do {
                 try writeDiscoveryFiles(apiToken: apiToken)
@@ -134,12 +134,6 @@ final class LocalAPIAuthenticator: @unchecked Sendable {
     ) {
         token = OSAllocatedUnfairLock<String?>(initialState: initialToken)
         self.requiresAuthentication = OSAllocatedUnfairLock<Bool>(initialState: requiresAuthentication)
-
-        if initialToken == nil,
-           let existingToken = KeychainService.load(service: Self.keychainService),
-           !existingToken.isEmpty {
-            token.withLock { $0 = existingToken }
-        }
     }
 
     func currentToken() -> String? {

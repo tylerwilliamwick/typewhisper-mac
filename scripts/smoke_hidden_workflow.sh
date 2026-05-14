@@ -52,6 +52,8 @@ WORKFLOW_MODEL="${TYPEWHISPER_WORKFLOW_MODEL:-gemma-4-e2b-it-4bit}"
 SMOKE_ITERATIONS="${TYPEWHISPER_SMOKE_ITERATIONS:-1}"
 MAX_RSS_DELTA_KB="${TYPEWHISPER_MAX_RSS_DELTA_KB:-}"
 LOG_LOOKBACK="${TYPEWHISPER_LOG_LOOKBACK:-10m}"
+HEADLESS_API_MODE="${TYPEWHISPER_HEADLESS_API:-0}"
+HEADLESS_API_PORT="${TYPEWHISPER_HEADLESS_API_PORT:-8978}"
 BUNDLE_ID="$(bundle_identifier)"
 if [[ -n "${TYPEWHISPER_PREF_DOMAIN:-}" ]]; then
   PREF_DOMAIN="${TYPEWHISPER_PREF_DOMAIN}"
@@ -159,7 +161,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "TypeWhisper hidden app workflow smoke, not daemon verification."
+case "${HEADLESS_API_MODE}" in
+  1 | true | yes) ;;
+  0 | false | no) ;;
+  *) die "TYPEWHISPER_HEADLESS_API must be 1/true/yes or 0/false/no." ;;
+esac
+
+if [[ "${HEADLESS_API_MODE}" =~ ^(1|true|yes)$ ]]; then
+  echo "TypeWhisper direct headless API workflow smoke."
+else
+  echo "TypeWhisper hidden app workflow smoke, not daemon verification."
+fi
 
 require_command defaults
 require_command jq
@@ -206,7 +218,13 @@ if defaults export "${PREF_DOMAIN}" "${PREF_BACKUP}" >/dev/null 2>&1; then
 fi
 
 defaults write "${PREF_DOMAIN}" apiServerEnabled -bool true
-defaults write "${PREF_DOMAIN}" apiServerRequiresAuthentication -bool true
+if [[ "${HEADLESS_API_MODE}" =~ ^(1|true|yes)$ ]]; then
+  [[ "${HEADLESS_API_PORT}" =~ ^[1-9][0-9]*$ ]] || die "TYPEWHISPER_HEADLESS_API_PORT must be a positive integer."
+  defaults write "${PREF_DOMAIN}" apiServerPort -int "${HEADLESS_API_PORT}"
+  defaults write "${PREF_DOMAIN}" apiServerRequiresAuthentication -bool false
+else
+  defaults write "${PREF_DOMAIN}" apiServerRequiresAuthentication -bool true
+fi
 defaults write "${PREF_DOMAIN}" selectedEngine -string "${ENGINE}"
 defaults write "${PREF_DOMAIN}" selectedModelId -string "${MODEL}"
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.parakeet.selectedModel" -string "${MODEL}"
@@ -219,7 +237,14 @@ defaults write "${PREF_DOMAIN}" workflowDefaultLLMCloudModel -string "${WORKFLOW
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.gemma4.selectedLLMModel" -string "${WORKFLOW_MODEL}"
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.gemma4.loadedModel" -string "${WORKFLOW_MODEL}"
 
-open -gj "${APP_PATH}"
+if [[ "${HEADLESS_API_MODE}" =~ ^(1|true|yes)$ ]]; then
+  "${APP_PATH}/Contents/MacOS/TypeWhisper" \
+    --headless-api \
+    --api-port "${HEADLESS_API_PORT}" \
+    --api-no-auth > "${TMP_DIR}/headless.stdout" 2> "${TMP_DIR}/headless.stderr" &
+else
+  open -gj "${APP_PATH}"
+fi
 
 for _ in {1..20}; do
   PID="$(find_typewhisper_pid)"
@@ -323,6 +348,7 @@ fi
 jq -n \
   --arg app_path "${APP_PATH}" \
   --arg cli_path "${CLI_PATH}" \
+  --arg headless_api "${HEADLESS_API_MODE}" \
   --arg workflow "${WORKFLOW_NAME}" \
   --arg engine "${ENGINE}" \
   --arg model "${MODEL}" \
@@ -334,6 +360,7 @@ jq -n \
   '{
     app_path: $app_path,
     cli_path: $cli_path,
+    headless_api: ($headless_api | test("^(1|true|yes)$")),
     workflow: $workflow,
     engine: $engine,
     model: $model,
@@ -344,6 +371,10 @@ jq -n \
     rss_end_kb: (if $rss_end_kb == "" then null else ($rss_end_kb | tonumber) end)
   }' > "${SUMMARY_OUTPUT}"
 
-echo "Hidden workflow smoke passed."
+if [[ "${HEADLESS_API_MODE}" =~ ^(1|true|yes)$ ]]; then
+  echo "Headless API workflow smoke passed."
+else
+  echo "Hidden workflow smoke passed."
+fi
 cat "${SUMMARY_OUTPUT}"
 cat "${OUTPUT_JSON}"

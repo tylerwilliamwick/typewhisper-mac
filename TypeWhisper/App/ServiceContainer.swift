@@ -275,4 +275,41 @@ final class ServiceContainer: ObservableObject {
         }
 
     }
+
+    func initializeHeadlessAPI(options: HeadlessLaunchOptions) async {
+        guard !AppConstants.isRunningTests else { return }
+
+        configurePluginRuntime()
+        pluginManager.scanAndLoadPlugins()
+        restoreProviderSelections()
+
+        if let port = options.port {
+            apiServerViewModel.port = port
+        }
+        apiServerViewModel.requiresAuthentication = options.requiresAuthentication
+        apiServerViewModel.isEnabled = true
+        apiServerViewModel.startServer()
+
+        if apiServerViewModel.isRunning {
+            print("headless-api=running port=\(apiServerViewModel.port)")
+        } else if let errorMessage = apiServerViewModel.errorMessage {
+            fputs("headless-api=failed \(errorMessage)\n", stderr)
+            exit(1)
+        }
+    }
+
+    private func configurePluginRuntime() {
+        pluginManager.setRuleNamesProvider { [weak self] in
+            self?.workflowService.availableRuleNames ?? []
+        }
+        pluginManager.setWorkflowProvider { [weak self] in
+            self?.workflowService.workflows.map(\.pluginWorkflowInfo) ?? []
+        }
+    }
+
+    private func restoreProviderSelections() {
+        modelManagerService.restoreProviderSelection()
+        watchFolderViewModel.reconcileSelectionWithAvailablePlugins()
+        promptProcessingService.validateSelectionAfterPluginLoad()
+    }
 }
