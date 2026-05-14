@@ -2303,6 +2303,134 @@ final class APIRouterAndHandlersTests: XCTestCase {
     }
 
     @MainActor
+    func testTranscribeLocalFileWorkflowUsesDefaultProviderAndModelMetadata() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        let audioDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+            TestSupport.remove(audioDirectory)
+        }
+
+        MockTranscriptionPlugin.reset()
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "com.typewhisper.mock.llm"
+        plugin.models = [PluginModelInfo(id: "mock-default-model", displayName: "Mock Default Model")]
+        plugin.responseText = "workflow default metadata text"
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory, withMockTranscriptionPlugin: true)
+        context?.workflowService.defaultProviderId = "com.typewhisper.mock.llm"
+        context?.workflowService.defaultCloudModel = "mock-default-model"
+        let originalLoadedPlugins = Self.preserveLoadedPlugins()
+        defer { Self.restoreLoadedPlugins(originalLoadedPlugins) }
+        PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+            manifest: PluginManifest(
+                id: "com.typewhisper.mock.llm",
+                name: "Mock LLM",
+                version: "1.0.0",
+                principalClass: "APIRouterMockLLMProviderPlugin"
+            ),
+            instance: plugin,
+            bundle: Bundle.main,
+            sourceURL: appSupportDirectory,
+            isEnabled: true
+        ))
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "Default Metadata Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+        ))
+
+        let fileURL = audioDirectory.appendingPathComponent("workflow-default-metadata.wav")
+        try WavEncoder.encode(Array(repeating: Float(0), count: 1600)).write(to: fileURL)
+
+        let response = try Self.jsonObject(await XCTUnwrap(context?.router).route(
+            HTTPRequest(
+                method: "POST",
+                path: "/v1/transcribe/local-file",
+                queryParams: [:],
+                headers: ["content-type": "application/json"],
+                body: try JSONSerialization.data(withJSONObject: [
+                    "path": fileURL.path,
+                    "workflow_id": workflow.id.uuidString,
+                ])
+            )
+        ))
+
+        XCTAssertEqual(response["text"] as? String, "workflow default metadata text")
+        XCTAssertEqual(response["workflow_provider"] as? String, "com.typewhisper.mock.llm")
+        XCTAssertEqual(response["workflow_model"] as? String, "mock-default-model")
+        XCTAssertEqual(plugin.lastRequestedModel, "mock-default-model")
+    }
+
+    @MainActor
+    func testTranscribeLocalFileWorkflowModelOnlyOverrideUsesDefaultProvider() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        let audioDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+            TestSupport.remove(audioDirectory)
+        }
+
+        MockTranscriptionPlugin.reset()
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "com.typewhisper.mock.llm"
+        plugin.models = [
+            PluginModelInfo(id: "mock-default-model", displayName: "Mock Default Model"),
+            PluginModelInfo(id: "mock-override-model", displayName: "Mock Override Model"),
+        ]
+        plugin.responseText = "workflow model-only override text"
+        context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory, withMockTranscriptionPlugin: true)
+        context?.workflowService.defaultProviderId = "com.typewhisper.mock.llm"
+        context?.workflowService.defaultCloudModel = "mock-default-model"
+        let originalLoadedPlugins = Self.preserveLoadedPlugins()
+        defer { Self.restoreLoadedPlugins(originalLoadedPlugins) }
+        PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+            manifest: PluginManifest(
+                id: "com.typewhisper.mock.llm",
+                name: "Mock LLM",
+                version: "1.0.0",
+                principalClass: "APIRouterMockLLMProviderPlugin"
+            ),
+            instance: plugin,
+            bundle: Bundle.main,
+            sourceURL: appSupportDirectory,
+            isEnabled: true
+        ))
+        let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
+            name: "Model Only Rewrite",
+            template: .custom,
+            trigger: .manual(),
+            behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+        ))
+
+        let fileURL = audioDirectory.appendingPathComponent("workflow-model-only.wav")
+        try WavEncoder.encode(Array(repeating: Float(0), count: 1600)).write(to: fileURL)
+
+        let response = try Self.jsonObject(await XCTUnwrap(context?.router).route(
+            HTTPRequest(
+                method: "POST",
+                path: "/v1/transcribe/local-file",
+                queryParams: [:],
+                headers: ["content-type": "application/json"],
+                body: try JSONSerialization.data(withJSONObject: [
+                    "path": fileURL.path,
+                    "workflow_id": workflow.id.uuidString,
+                    "workflow_model": "mock-override-model",
+                ])
+            )
+        ))
+
+        XCTAssertEqual(response["text"] as? String, "workflow model-only override text")
+        XCTAssertEqual(response["workflow_provider"] as? String, "com.typewhisper.mock.llm")
+        XCTAssertEqual(response["workflow_model"] as? String, "mock-override-model")
+        XCTAssertEqual(plugin.lastRequestedModel, "mock-override-model")
+    }
+
+    @MainActor
     func testTranscribeLocalFileWorkflowProcessingTimeIncludesWorkflowDuration() async throws {
         let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
         let audioDirectory = try TestSupport.makeTemporaryDirectory()
