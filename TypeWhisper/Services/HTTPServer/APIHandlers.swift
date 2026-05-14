@@ -1,4 +1,5 @@
 import Foundation
+import TypeWhisperPluginSDK
 import os
 
 private let apiLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "typewhisper-mac", category: "APIHandlers")
@@ -845,8 +846,25 @@ final class APIHandlers: @unchecked Sendable {
 
     private enum WorkflowResolveError: Error {
         case missingSelector
+        case multipleSelectors
+        case invalidWorkflowId
         case notFound
         case ambiguous
+    }
+
+    private struct WorkflowLLMResolution {
+        let provider: String?
+        let model: String?
+    }
+
+    private struct ResolvedLLMProvider {
+        let providerName: String
+        let supportedModels: [PluginModelInfo]
+    }
+
+    private enum WorkflowLLMOverrideError: Error {
+        case unknownProvider
+        case unsupportedModel
     }
 
     private func handleProcessWorkflow(_ request: HTTPRequest) async -> HTTPResponse {
@@ -873,9 +891,13 @@ final class APIHandlers: @unchecked Sendable {
 
         let workflow: Workflow
         do {
-            workflow = try resolveWorkflow(selector: workflowSelector(from: payload))
+            workflow = try resolveWorkflow(from: payload)
         } catch WorkflowResolveError.missingSelector {
             return .error(status: 400, message: "Missing workflow selector")
+        } catch WorkflowResolveError.multipleSelectors {
+            return .error(status: 400, message: "Provide either workflow_id or workflow, not both")
+        } catch WorkflowResolveError.invalidWorkflowId {
+            return .error(status: 400, message: "workflow_id must be a UUID")
         } catch WorkflowResolveError.ambiguous {
             return .error(status: 400, message: "Ambiguous workflow selector")
         } catch WorkflowResolveError.notFound {
@@ -895,8 +917,17 @@ final class APIHandlers: @unchecked Sendable {
             return .error(status: 409, message: "Workflow is not processable")
         }
 
-        let provider = payload.provider ?? workflowService.llmProviderId(for: workflow)
-        let model = payload.model ?? workflowService.llmCloudModel(for: workflow)
+        let llmResolution: WorkflowLLMResolution
+        do {
+            llmResolution = try resolveLLMOverrides(for: workflow, payload: payload)
+        } catch WorkflowLLMOverrideError.unknownProvider {
+            return .error(status: 400, message: "Unknown provider")
+        } catch WorkflowLLMOverrideError.unsupportedModel {
+            return .error(status: 400, message: "Model is not supported by provider")
+        } catch {
+            return .error(status: 500, message: "Workflow override resolution failed")
+        }
+
         let start = Date()
 
         do {
@@ -904,8 +935,8 @@ final class APIHandlers: @unchecked Sendable {
                 workflow: workflow,
                 text: sourceText,
                 detectedLanguage: payload.detected_language,
-                providerOverride: payload.provider,
-                cloudModelOverride: payload.model
+                providerOverride: llmResolution.provider,
+                cloudModelOverride: llmResolution.model
             )
 
             return .json(WorkflowProcessResponse(
@@ -913,8 +944,8 @@ final class APIHandlers: @unchecked Sendable {
                 source_text: sourceText,
                 workflow_id: workflow.id.uuidString,
                 workflow_name: workflow.name,
-                provider: provider,
-                model: model,
+                provider: llmResolution.provider,
+                model: llmResolution.model,
                 processing_time: Date().timeIntervalSince(start)
             ))
         } catch {
@@ -922,35 +953,30 @@ final class APIHandlers: @unchecked Sendable {
         }
     }
 
-    private func workflowSelector(from payload: WorkflowProcessRequest) -> String? {
-        let workflowId = payload.workflow_id?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if workflowId?.isEmpty == false {
-            return workflowId
-        }
-
-        let workflowName = payload.workflow?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if workflowName?.isEmpty == false {
-            return workflowName
-        }
-
-        return nil
-    }
-
     @MainActor
-    private func resolveWorkflow(selector rawSelector: String?) throws -> Workflow {
-        guard let selector = rawSelector?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !selector.isEmpty else {
-            throw WorkflowResolveError.missingSelector
+    private func resolveWorkflow(from payload: WorkflowProcessRequest) throws -> Workflow {
+        let workflowId = cleaned(payload.workflow_id)
+        let workflowName = cleaned(payload.workflow)
+
+        if workflowId != nil, workflowName != nil {
+            throw WorkflowResolveError.multipleSelectors
         }
 
-        if let uuid = UUID(uuidString: selector) {
+        if let workflowId {
+            guard let uuid = UUID(uuidString: workflowId) else {
+                throw WorkflowResolveError.invalidWorkflowId
+            }
             guard let workflow = workflowService.workflow(id: uuid) else {
                 throw WorkflowResolveError.notFound
             }
             return workflow
         }
 
-        let matches = workflowService.workflows.filter { $0.name == selector }
+        guard let workflowName else {
+            throw WorkflowResolveError.missingSelector
+        }
+
+        let matches = workflowService.workflows.filter { $0.name == workflowName }
         guard !matches.isEmpty else {
             throw WorkflowResolveError.notFound
         }
@@ -958,6 +984,57 @@ final class APIHandlers: @unchecked Sendable {
             throw WorkflowResolveError.ambiguous
         }
         return workflow
+    }
+
+    @MainActor
+    private func resolveLLMOverrides(for workflow: Workflow, payload: WorkflowProcessRequest) throws -> WorkflowLLMResolution {
+        let requestedProvider = cleaned(payload.provider)
+        let requestedModel = cleaned(payload.model)
+        let workflowProvider = cleaned(workflowService.llmProviderId(for: workflow))
+        let workflowModel = cleaned(workflowService.llmCloudModel(for: workflow))
+        let effectiveProvider = requestedProvider ?? workflowProvider
+        let effectiveModel = requestedModel ?? workflowModel
+
+        guard requestedProvider != nil || requestedModel != nil else {
+            return WorkflowLLMResolution(provider: effectiveProvider, model: effectiveModel)
+        }
+
+        guard let providerInput = effectiveProvider,
+              let provider = resolvedLLMProvider(for: providerInput) else {
+            throw WorkflowLLMOverrideError.unknownProvider
+        }
+
+        if let effectiveModel {
+            let models = provider.supportedModels
+            if !models.isEmpty,
+               !models.contains(where: { $0.id == effectiveModel }) {
+                throw WorkflowLLMOverrideError.unsupportedModel
+            }
+        }
+
+        return WorkflowLLMResolution(provider: provider.providerName, model: effectiveModel)
+    }
+
+    @MainActor
+    private func resolvedLLMProvider(for providerInput: String) -> ResolvedLLMProvider? {
+        if providerInput == PromptProcessingService.appleIntelligenceId {
+            return ResolvedLLMProvider(providerName: providerInput, supportedModels: [])
+        }
+
+        for loadedPlugin in PluginManager.shared.loadedPlugins where loadedPlugin.isEnabled {
+            guard let provider = loadedPlugin.instance as? any LLMProviderPlugin else { continue }
+            if loadedPlugin.manifest.id == providerInput ||
+                provider.providerName.caseInsensitiveCompare(providerInput) == .orderedSame {
+                return ResolvedLLMProvider(providerName: provider.providerName, supportedModels: provider.supportedModels)
+            }
+        }
+
+        return nil
+    }
+
+    private func cleaned(_ string: String?) -> String? {
+        let trimmed = string?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed?.isEmpty == false ? trimmed : nil
     }
 
     // MARK: - POST /v1/dictation/start
