@@ -50,6 +50,7 @@ MODEL="${TYPEWHISPER_MODEL:-parakeet-tdt-0.6b-v3}"
 PHRASE="${TYPEWHISPER_DICTATION_PHRASE:-type whisper microphone smoke test}"
 EXPECTED="${TYPEWHISPER_DICTATION_EXPECTED:-type whisper}"
 LOG_LOOKBACK="${TYPEWHISPER_LOG_LOOKBACK:-10m}"
+BUNDLE_ID="$(bundle_identifier)"
 if [[ -n "${TYPEWHISPER_PREF_DOMAIN:-}" ]]; then
   PREF_DOMAIN="${TYPEWHISPER_PREF_DOMAIN}"
 elif [[ "${FLAVOR}" == "dev" ]]; then
@@ -85,6 +86,8 @@ PREF_DOMAIN_EXISTED=0
 DISCOVERY_FILE_EXISTED=0
 PORT_FILE_EXISTED=0
 TEXTEDIT_OPENED=0
+APP_WAS_RUNNING=0
+RELAUNCH_AFTER_SMOKE="${TYPEWHISPER_RELAUNCH_AFTER_SMOKE:-1}"
 
 require_command() {
   command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
@@ -92,6 +95,35 @@ require_command() {
 
 find_typewhisper_pid() {
   pgrep -f "${APP_PATH}/Contents/MacOS/TypeWhisper" | head -n 1 || true
+}
+
+quit_typewhisper() {
+  local pid
+
+  if [[ -n "${BUNDLE_ID}" ]]; then
+    osascript -e "tell application id \"${BUNDLE_ID}\" to quit" >/dev/null 2>&1 || true
+  fi
+
+  for _ in {1..15}; do
+    pid="$(find_typewhisper_pid)"
+    [[ -z "${pid}" ]] && return 0
+    sleep 1
+  done
+
+  pid="$(find_typewhisper_pid)"
+  [[ -n "${pid}" ]] && kill "${pid}" >/dev/null 2>&1 || true
+}
+
+curl_json() {
+  local method="$1"
+  local url="$2"
+  local output="$3"
+  local status
+
+  status="$(curl -sS "${CURL_AUTH_ARGS[@]}" -X "${method}" -o "${output}" -w "%{http_code}" "${url}")" || {
+    die "curl failed for ${method} ${url}: $(cat "${output}" 2>/dev/null || true)"
+  }
+  [[ "${status}" =~ ^2 ]] || die "HTTP ${status} for ${method} ${url}: $(cat "${output}")"
 }
 
 cleanup() {
@@ -114,6 +146,7 @@ APPLESCRIPT
   fi
 
   log show --last "${LOG_LOOKBACK}" --predicate 'process == "TypeWhisper"' --style compact > "${LOG_OUTPUT}" 2>/dev/null || true
+  quit_typewhisper
 
   if [[ "${PREF_EXPORTED}" == "1" ]]; then
     defaults import "${PREF_DOMAIN}" "${PREF_BACKUP}" >/dev/null 2>&1 || true
@@ -135,6 +168,10 @@ APPLESCRIPT
     cp "${PORT_BACKUP}" "${PORT_FILE}" >/dev/null 2>&1 || true
   else
     rm -f "${PORT_FILE}" >/dev/null 2>&1 || true
+  fi
+
+  if [[ "${APP_WAS_RUNNING}" == "1" && "${RELAUNCH_AFTER_SMOKE}" =~ ^(1|true|yes)$ ]]; then
+    open -gj "${APP_PATH}" >/dev/null 2>&1 || true
   fi
 
   echo "Real dictation smoke artifacts: ${TMP_DIR}"
@@ -161,6 +198,11 @@ else
 fi
 
 mkdir -p "${SUPPORT_DIR}"
+if [[ -n "$(find_typewhisper_pid)" ]]; then
+  APP_WAS_RUNNING=1
+  quit_typewhisper
+fi
+
 if [[ -f "${DISCOVERY_FILE}" ]]; then
   cp "${DISCOVERY_FILE}" "${DISCOVERY_BACKUP}"
   DISCOVERY_FILE_EXISTED=1
@@ -248,13 +290,13 @@ APPLESCRIPT
 TEXTEDIT_OPENED=1
 sleep 1
 
-curl -fsS "${CURL_AUTH_ARGS[@]}" -X POST "http://127.0.0.1:${PORT}/v1/dictation/start" > "${START_JSON}"
+curl_json POST "http://127.0.0.1:${PORT}/v1/dictation/start" "${START_JSON}"
 SESSION_ID="$(jq -r '.id // empty' "${START_JSON}")"
 [[ -n "${SESSION_ID}" ]] || die "Dictation start did not return a session id."
 
 say "${PHRASE}"
 sleep "${TYPEWHISPER_DICTATION_SETTLE_SECONDS:-1}"
-curl -fsS "${CURL_AUTH_ARGS[@]}" -X POST "http://127.0.0.1:${PORT}/v1/dictation/stop" > "${STOP_JSON}"
+curl_json POST "http://127.0.0.1:${PORT}/v1/dictation/stop" "${STOP_JSON}"
 
 for _ in {1..60}; do
   curl -fsS "${CURL_AUTH_ARGS[@]}" "http://127.0.0.1:${PORT}/v1/dictation/transcription?id=${SESSION_ID}" > "${SESSION_JSON}" || true

@@ -52,6 +52,7 @@ WORKFLOW_MODEL="${TYPEWHISPER_WORKFLOW_MODEL:-gemma-4-e2b-it-4bit}"
 SMOKE_ITERATIONS="${TYPEWHISPER_SMOKE_ITERATIONS:-1}"
 MAX_RSS_DELTA_KB="${TYPEWHISPER_MAX_RSS_DELTA_KB:-}"
 LOG_LOOKBACK="${TYPEWHISPER_LOG_LOOKBACK:-10m}"
+BUNDLE_ID="$(bundle_identifier)"
 if [[ -n "${TYPEWHISPER_PREF_DOMAIN:-}" ]]; then
   PREF_DOMAIN="${TYPEWHISPER_PREF_DOMAIN}"
 elif [[ "${FLAVOR}" == "dev" ]]; then
@@ -84,6 +85,8 @@ PREF_EXPORTED=0
 PREF_DOMAIN_EXISTED=0
 DISCOVERY_FILE_EXISTED=0
 PORT_FILE_EXISTED=0
+APP_WAS_RUNNING=0
+RELAUNCH_AFTER_SMOKE="${TYPEWHISPER_RELAUNCH_AFTER_SMOKE:-1}"
 
 require_command() {
   command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
@@ -98,6 +101,23 @@ rss_kb_for_pid() {
   ps -o rss= -p "${pid}" 2>/dev/null | awk '{print $1}'
 }
 
+quit_typewhisper() {
+  local pid
+
+  if [[ -n "${BUNDLE_ID}" ]]; then
+    osascript -e "tell application id \"${BUNDLE_ID}\" to quit" >/dev/null 2>&1 || true
+  fi
+
+  for _ in {1..15}; do
+    pid="$(find_typewhisper_pid)"
+    [[ -z "${pid}" ]] && return 0
+    sleep 1
+  done
+
+  pid="$(find_typewhisper_pid)"
+  [[ -n "${pid}" ]] && kill "${pid}" >/dev/null 2>&1 || true
+}
+
 cleanup() {
   local status=$?
 
@@ -106,6 +126,7 @@ cleanup() {
   fi
 
   log show --last "${LOG_LOOKBACK}" --predicate 'process == "TypeWhisper"' --style compact > "${LOG_OUTPUT}" 2>/dev/null || true
+  quit_typewhisper
 
   if [[ "${PREF_EXPORTED}" == "1" ]]; then
     defaults import "${PREF_DOMAIN}" "${PREF_BACKUP}" >/dev/null 2>&1 || true
@@ -129,6 +150,10 @@ cleanup() {
     rm -f "${PORT_FILE}" >/dev/null 2>&1 || true
   fi
 
+  if [[ "${APP_WAS_RUNNING}" == "1" && "${RELAUNCH_AFTER_SMOKE}" =~ ^(1|true|yes)$ ]]; then
+    open -gj "${APP_PATH}" >/dev/null 2>&1 || true
+  fi
+
   echo "Hidden app smoke artifacts: ${TMP_DIR}"
   exit "${status}"
 }
@@ -143,6 +168,7 @@ require_command say
 require_command ffmpeg
 require_command nc
 require_command rg
+require_command osascript
 
 [[ -d "${APP_PATH}" ]] || die "App not found: ${APP_PATH}"
 [[ "${SMOKE_ITERATIONS}" =~ ^[1-9][0-9]*$ ]] || die "TYPEWHISPER_SMOKE_ITERATIONS must be a positive integer."
@@ -156,6 +182,11 @@ else
 fi
 
 mkdir -p "${SUPPORT_DIR}"
+
+if [[ -n "$(find_typewhisper_pid)" ]]; then
+  APP_WAS_RUNNING=1
+  quit_typewhisper
+fi
 
 if [[ -f "${DISCOVERY_FILE}" ]]; then
   cp "${DISCOVERY_FILE}" "${DISCOVERY_BACKUP}"
