@@ -41,6 +41,7 @@ Request JSON:
 ```json
 {
   "workflow_id": "UUID-or-name",
+  "workflow": "exact workflow name",
   "text": "raw text to process",
   "detected_language": "en",
   "provider": "Gemma 4 (MLX)",
@@ -48,7 +49,9 @@ Request JSON:
 }
 ```
 
-Only `workflow_id` and `text` are required. `workflow_id` may be a UUID or exact workflow name. Optional provider/model fields are request-scoped overrides for the workflow processing call, not persisted settings.
+Only one workflow selector and `text` are required. `workflow_id` may be a UUID or exact workflow name. `workflow` resolves by exact workflow name and can be used when the workflow name itself is UUID-shaped. Passing both selectors is rejected. Optional provider/model fields are request-scoped overrides for the workflow processing call, not persisted settings.
+
+For LLM workflows, the effective provider/model is resolved from request overrides first and workflow/default settings second. If a provider can be resolved, the model is validated against that provider's advertised model list. Unknown providers and unsupported models are rejected before processing. Apple Intelligence is treated as a model-less provider, so explicit model overrides are rejected. Apple Translate workflows do not use LLM provider/model metadata; their response still includes `provider` and `model` keys with `null` values.
 
 Response JSON:
 
@@ -64,12 +67,16 @@ Response JSON:
 }
 ```
 
+`provider` and `model` are always present. They may be `null` when no LLM provider/model applies.
+
 Errors:
 
-- `400`: missing text, invalid JSON, ambiguous selector.
+- `400`: invalid JSON, missing text, missing selector, both selectors present, ambiguous exact-name selector, unknown provider, unsupported model, Apple Intelligence model override.
 - `404`: workflow not found.
-- `409`: workflow disabled or not processable.
-- `500`: provider/model processing failure.
+- `409`: workflow disabled, workflow not processable, missing API key, provider not ready, no provider configured.
+- `413`: input too long for the selected LLM provider.
+- `503`: selected LLM provider unavailable on this device.
+- `500`: provider error or unexpected processing failure.
 
 ### `POST /v1/transcribe` and `/v1/transcribe/local-file`
 
