@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import Security
 
 struct KeychainService: Sendable {
@@ -30,11 +31,15 @@ struct KeychainService: Sendable {
 
     static func load(service: String) -> String? {
         let fullService = servicePrefix + service
+        let context = LAContext()
+        context.interactionNotAllowed = true
+
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: fullService,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationContext as String: context,
         ]
 
         var result: AnyObject?

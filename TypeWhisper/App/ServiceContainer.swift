@@ -280,6 +280,7 @@ final class ServiceContainer: ObservableObject {
         guard !AppConstants.isRunningTests else { return }
 
         configurePluginRuntime()
+        HostServicesImpl.suppressSecretLoading = true
         pluginManager.scanAndLoadPlugins()
         restoreProviderSelections()
 

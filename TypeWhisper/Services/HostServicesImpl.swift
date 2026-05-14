@@ -3,6 +3,8 @@ import Foundation
 import TypeWhisperPluginSDK
 
 final class HostServicesImpl: HostServices, @unchecked Sendable {
+    nonisolated(unsafe) static var suppressSecretLoading = false
+
     let pluginId: String
     let pluginDataDirectory: URL
     let eventBus: EventBusProtocol
@@ -40,6 +42,9 @@ final class HostServicesImpl: HostServices, @unchecked Sendable {
     }
 
     func loadSecret(key: String) -> String? {
+        if Self.suppressSecretLoading {
+            return nil
+        }
         let scopedService = "\(pluginId).\(key)"
         return KeychainService.load(service: scopedService)
     }
