@@ -1856,6 +1856,147 @@ final class APIRouterAndHandlersTests: XCTestCase {
         XCTAssertEqual(MockTranscriptionPlugin.lastPrompt, "TypeWhisper, WhisperKit")
     }
 
+    func testTranscribeEndpointMultipartAppliesWorkflowWhenRequested() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        MockTranscriptionPlugin.reset()
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "com.typewhisper.mock.llm"
+        plugin.models = [PluginModelInfo(id: "mock-model", displayName: "Mock Model")]
+        plugin.responseText = "workflow multipart text"
+        let (apiContext, workflowId) = try await MainActor.run {
+            let apiContext = Self.makeAPIContext(appSupportDirectory: appSupportDirectory, withMockTranscriptionPlugin: true)
+            PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.llm",
+                    name: "Mock LLM",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockLLMProviderPlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            ))
+            let workflow = try XCTUnwrap(apiContext.workflowService.addWorkflow(
+                name: "Multipart Rewrite",
+                template: .custom,
+                trigger: .manual(),
+                behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+            ))
+            return (apiContext, workflow.id.uuidString)
+        }
+        context = apiContext
+
+        let router = try XCTUnwrap(context?.router)
+        let wavData = WavEncoder.encode(Array(repeating: Float(0), count: 1600))
+        let boundary = "TestBoundary-\(UUID().uuidString)"
+        var body = Data()
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"test.wav\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
+        body.append(wavData)
+        body.append("\r\n".data(using: .utf8)!)
+        for (name, value) in [
+            ("workflow", "Multipart Rewrite"),
+            ("workflow_provider", "com.typewhisper.mock.llm"),
+            ("workflow_model", "mock-model"),
+        ] {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(value)\r\n".data(using: .utf8)!)
+        }
+        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
+
+        let response = try Self.jsonObject(await router.route(
+            HTTPRequest(
+                method: "POST",
+                path: "/v1/transcribe",
+                queryParams: [:],
+                headers: ["content-type": "multipart/form-data; boundary=\(boundary)"],
+                body: body
+            )
+        ))
+
+        XCTAssertEqual(response["text"] as? String, "workflow multipart text")
+        XCTAssertEqual(response["source_text"] as? String, "transcribed")
+        XCTAssertEqual(response["workflow_id"] as? String, workflowId)
+        XCTAssertEqual(response["workflow_name"] as? String, "Multipart Rewrite")
+        XCTAssertEqual(response["workflow_provider"] as? String, "com.typewhisper.mock.llm")
+        XCTAssertEqual(response["workflow_model"] as? String, "mock-model")
+        XCTAssertEqual(response["engine"] as? String, "mock")
+        XCTAssertEqual(response["model"] as? String, "tiny")
+        XCTAssertEqual(plugin.lastUserText, "transcribed")
+    }
+
+    func testTranscribeEndpointRawBodyAppliesWorkflowHeadersWhenRequested() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        MockTranscriptionPlugin.reset()
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "com.typewhisper.mock.llm"
+        plugin.models = [PluginModelInfo(id: "mock-model", displayName: "Mock Model")]
+        plugin.responseText = "workflow raw-body text"
+        let (apiContext, workflowId) = try await MainActor.run {
+            let apiContext = Self.makeAPIContext(appSupportDirectory: appSupportDirectory, withMockTranscriptionPlugin: true)
+            PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.llm",
+                    name: "Mock LLM",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockLLMProviderPlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            ))
+            let workflow = try XCTUnwrap(apiContext.workflowService.addWorkflow(
+                name: "Raw Rewrite",
+                template: .custom,
+                trigger: .manual(),
+                behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+            ))
+            return (apiContext, workflow.id.uuidString)
+        }
+        context = apiContext
+
+        let response = try Self.jsonObject(await XCTUnwrap(context?.router).route(
+            HTTPRequest(
+                method: "POST",
+                path: "/v1/transcribe",
+                queryParams: [:],
+                headers: [
+                    "content-type": "audio/wav",
+                    "x-workflow-id": workflowId,
+                    "x-workflow-provider": "com.typewhisper.mock.llm",
+                    "x-workflow-model": "mock-model",
+                ],
+                body: WavEncoder.encode(Array(repeating: Float(0), count: 1600))
+            )
+        ))
+
+        XCTAssertEqual(response["text"] as? String, "workflow raw-body text")
+        XCTAssertEqual(response["source_text"] as? String, "transcribed")
+        XCTAssertEqual(response["workflow_id"] as? String, workflowId)
+        XCTAssertEqual(response["workflow_name"] as? String, "Raw Rewrite")
+        XCTAssertEqual(response["workflow_provider"] as? String, "com.typewhisper.mock.llm")
+        XCTAssertEqual(response["workflow_model"] as? String, "mock-model")
+        XCTAssertEqual(response["engine"] as? String, "mock")
+        XCTAssertEqual(response["model"] as? String, "tiny")
+        XCTAssertEqual(plugin.lastUserText, "transcribed")
+    }
+
     func testTranscribeEndpointUsesOverrideEngineBudgetForDictionaryPrompt() async throws {
         let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
         var context: APIContext?
@@ -2079,8 +2220,79 @@ final class APIRouterAndHandlersTests: XCTestCase {
         ))
 
         XCTAssertEqual(response["text"] as? String, "transcribed")
+        XCTAssertNil(response["source_text"])
+        XCTAssertNil(response["workflow_name"])
         XCTAssertEqual(MockTranscriptionPlugin.lastLanguageSelection.languageHints, [])
         XCTAssertNil(MockTranscriptionPlugin.lastLanguageSelection.requestedLanguage)
+    }
+
+    func testTranscribeLocalFileEndpointAppliesWorkflowWhenRequested() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        let audioDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+            TestSupport.remove(audioDirectory)
+        }
+
+        MockTranscriptionPlugin.reset()
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "com.typewhisper.mock.llm"
+        plugin.models = [PluginModelInfo(id: "mock-model", displayName: "Mock Model")]
+        plugin.responseText = "workflow local-file text"
+        let (apiContext, workflowId) = try await MainActor.run {
+            let apiContext = Self.makeAPIContext(appSupportDirectory: appSupportDirectory, withMockTranscriptionPlugin: true)
+            PluginManager.shared.loadedPlugins.append(LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.llm",
+                    name: "Mock LLM",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockLLMProviderPlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            ))
+            let workflow = try XCTUnwrap(apiContext.workflowService.addWorkflow(
+                name: "Local Rewrite",
+                template: .custom,
+                trigger: .manual(),
+                behavior: WorkflowBehavior(settings: ["prompt": "Rewrite."])
+            ))
+            return (apiContext, workflow.id.uuidString)
+        }
+        context = apiContext
+
+        let fileURL = audioDirectory.appendingPathComponent("workflow.wav")
+        try WavEncoder.encode(Array(repeating: Float(0), count: 1600)).write(to: fileURL)
+
+        let body: [String: Any] = [
+            "path": fileURL.path,
+            "workflow_id": workflowId,
+            "workflow_provider": "com.typewhisper.mock.llm",
+            "workflow_model": "mock-model",
+        ]
+        let response = try Self.jsonObject(await XCTUnwrap(context?.router).route(
+            HTTPRequest(
+                method: "POST",
+                path: "/v1/transcribe/local-file",
+                queryParams: [:],
+                headers: ["content-type": "application/json"],
+                body: try JSONSerialization.data(withJSONObject: body)
+            )
+        ))
+
+        XCTAssertEqual(response["text"] as? String, "workflow local-file text")
+        XCTAssertEqual(response["source_text"] as? String, "transcribed")
+        XCTAssertEqual(response["workflow_id"] as? String, workflowId)
+        XCTAssertEqual(response["workflow_name"] as? String, "Local Rewrite")
+        XCTAssertEqual(response["workflow_provider"] as? String, "com.typewhisper.mock.llm")
+        XCTAssertEqual(response["workflow_model"] as? String, "mock-model")
+        XCTAssertEqual(response["engine"] as? String, "mock")
+        XCTAssertEqual(response["model"] as? String, "tiny")
+        XCTAssertEqual(plugin.lastUserText, "transcribed")
     }
 
     func testTranscribeLocalFileEndpointUsesLanguageHintsAndEngineModelOverrides() async throws {

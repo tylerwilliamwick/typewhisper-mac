@@ -66,6 +66,10 @@ final class APIHandlers: @unchecked Sendable {
         var requestPrompt: String? = nil
         var engineOverride: String? = nil
         var modelOverride: String? = nil
+        var workflowId: String? = nil
+        var workflow: String? = nil
+        var workflowProvider: String? = nil
+        var workflowModel: String? = nil
         var awaitDownload = false
     }
 
@@ -79,6 +83,10 @@ final class APIHandlers: @unchecked Sendable {
         let prompt: String?
         let engine: String?
         let model: String?
+        let workflow: String?
+        let workflowId: String?
+        let workflowProvider: String?
+        let workflowModel: String?
 
         enum CodingKeys: String, CodingKey {
             case path
@@ -90,6 +98,10 @@ final class APIHandlers: @unchecked Sendable {
             case prompt
             case engine
             case model
+            case workflow
+            case workflowId = "workflow_id"
+            case workflowProvider = "workflow_provider"
+            case workflowModel = "workflow_model"
         }
     }
 
@@ -162,6 +174,11 @@ final class APIHandlers: @unchecked Sendable {
                !val.isEmpty {
                 options.modelOverride = val
             }
+
+            options.workflow = multipartValue(named: "workflow", in: parts)
+            options.workflowId = multipartValue(named: "workflow_id", in: parts)
+            options.workflowProvider = multipartValue(named: "workflow_provider", in: parts)
+            options.workflowModel = multipartValue(named: "workflow_model", in: parts)
         } else if !request.body.isEmpty {
             audioData = request.body
             fileExtension = extensionFromMIME(contentType)
@@ -189,6 +206,10 @@ final class APIHandlers: @unchecked Sendable {
                !model.isEmpty {
                 options.modelOverride = model
             }
+            options.workflow = cleaned(request.headers["x-workflow"])
+            options.workflowId = cleaned(request.headers["x-workflow-id"])
+            options.workflowProvider = cleaned(request.headers["x-workflow-provider"])
+            options.workflowModel = cleaned(request.headers["x-workflow-model"])
         } else {
             return .error(status: 400, message: "No audio data provided")
         }
@@ -243,6 +264,10 @@ final class APIHandlers: @unchecked Sendable {
         options.requestPrompt = payload.prompt?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         options.engineOverride = payload.engine?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         options.modelOverride = payload.model?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        options.workflow = payload.workflow?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        options.workflowId = payload.workflowId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        options.workflowProvider = payload.workflowProvider?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        options.workflowModel = payload.workflowModel?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
 
         do {
             let samples = try await audioFileService.loadAudioSamples(from: fileURL)
@@ -345,6 +370,26 @@ final class APIHandlers: @unchecked Sendable {
                 override: resolvedOverride,
                 engineUsed: result.engineUsed
             )
+            let workflowResult: WorkflowProcessOutcome?
+            if options.workflowId != nil || options.workflow != nil {
+                let payload = WorkflowProcessRequest(
+                    workflow_id: options.workflowId,
+                    workflow: options.workflow,
+                    text: finalText,
+                    detected_language: result.detectedLanguage,
+                    provider: options.workflowProvider,
+                    model: options.workflowModel
+                )
+                switch await performWorkflowProcessing(payload) {
+                case .success(let outcome):
+                    workflowResult = outcome
+                    finalText = outcome.text
+                case .failure(let response):
+                    return response
+                }
+            } else {
+                workflowResult = nil
+            }
 
             if options.responseFormat == "verbose_json" {
                 struct SegmentEntry: Encodable {
@@ -374,6 +419,11 @@ final class APIHandlers: @unchecked Sendable {
 
                 struct VerboseResponse: Encodable {
                     let text: String
+                    let source_text: String?
+                    let workflow_id: String?
+                    let workflow_name: String?
+                    let workflow_provider: String?
+                    let workflow_model: String?
                     let language: String?
                     let duration: Double
                     let processing_time: Double
@@ -394,6 +444,11 @@ final class APIHandlers: @unchecked Sendable {
 
                 return .json(VerboseResponse(
                     text: finalText,
+                    source_text: workflowResult?.sourceText,
+                    workflow_id: workflowResult?.workflowId,
+                    workflow_name: workflowResult?.workflowName,
+                    workflow_provider: workflowResult?.provider,
+                    workflow_model: workflowResult?.model,
                     language: result.detectedLanguage,
                     duration: result.duration,
                     processing_time: result.processingTime,
@@ -404,6 +459,11 @@ final class APIHandlers: @unchecked Sendable {
             } else {
                 struct TranscribeResponse: Encodable {
                     let text: String
+                    let source_text: String?
+                    let workflow_id: String?
+                    let workflow_name: String?
+                    let workflow_provider: String?
+                    let workflow_model: String?
                     let language: String?
                     let duration: Double
                     let processing_time: Double
@@ -413,6 +473,11 @@ final class APIHandlers: @unchecked Sendable {
 
                 return .json(TranscribeResponse(
                     text: finalText,
+                    source_text: workflowResult?.sourceText,
+                    workflow_id: workflowResult?.workflowId,
+                    workflow_name: workflowResult?.workflowName,
+                    workflow_provider: workflowResult?.provider,
+                    workflow_model: workflowResult?.model,
                     language: result.detectedLanguage,
                     duration: result.duration,
                     processing_time: result.processingTime,
@@ -873,6 +938,21 @@ final class APIHandlers: @unchecked Sendable {
         }
     }
 
+    private struct WorkflowProcessOutcome {
+        let text: String
+        let sourceText: String
+        let workflowId: String
+        let workflowName: String
+        let provider: String?
+        let model: String?
+        let processingTime: Double
+    }
+
+    private enum WorkflowProcessingResult {
+        case success(WorkflowProcessOutcome)
+        case failure(HTTPResponse)
+    }
+
     private enum WorkflowResolveError: Error {
         case missingSelector
         case multipleSelectors
@@ -914,37 +994,55 @@ final class APIHandlers: @unchecked Sendable {
 
     @MainActor
     private func processWorkflowRequest(_ payload: WorkflowProcessRequest) async -> HTTPResponse {
+        switch await performWorkflowProcessing(payload) {
+        case .success(let outcome):
+            return .json(WorkflowProcessResponse(
+                text: outcome.text,
+                source_text: outcome.sourceText,
+                workflow_id: outcome.workflowId,
+                workflow_name: outcome.workflowName,
+                provider: outcome.provider,
+                model: outcome.model,
+                processing_time: outcome.processingTime
+            ))
+        case .failure(let response):
+            return response
+        }
+    }
+
+    @MainActor
+    private func performWorkflowProcessing(_ payload: WorkflowProcessRequest) async -> WorkflowProcessingResult {
         guard let sourceText = payload.text,
               !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return .error(status: 400, message: "Missing text")
+            return .failure(.error(status: 400, message: "Missing text"))
         }
 
         let workflow: Workflow
         do {
             workflow = try resolveWorkflow(from: payload)
         } catch WorkflowResolveError.missingSelector {
-            return .error(status: 400, message: "Missing workflow selector")
+            return .failure(.error(status: 400, message: "Missing workflow selector"))
         } catch WorkflowResolveError.multipleSelectors {
-            return .error(status: 400, message: "Provide either workflow_id or workflow, not both")
+            return .failure(.error(status: 400, message: "Provide either workflow_id or workflow, not both"))
         } catch WorkflowResolveError.invalidWorkflowId {
-            return .error(status: 400, message: "workflow_id must be a UUID")
+            return .failure(.error(status: 400, message: "workflow_id must be a UUID"))
         } catch WorkflowResolveError.ambiguous {
-            return .error(status: 400, message: "Ambiguous workflow selector")
+            return .failure(.error(status: 400, message: "Ambiguous workflow selector"))
         } catch WorkflowResolveError.notFound {
-            return .error(status: 404, message: "Workflow not found")
+            return .failure(.error(status: 404, message: "Workflow not found"))
         } catch {
-            return .error(status: 500, message: "Workflow resolution failed")
+            return .failure(.error(status: 500, message: "Workflow resolution failed"))
         }
 
         guard workflow.isEnabled else {
-            return .error(status: 409, message: "Workflow is disabled")
+            return .failure(.error(status: 409, message: "Workflow is disabled"))
         }
 
         guard workflowTextProcessingService.canProcess(
             workflow: workflow,
             detectedLanguage: payload.detected_language
         ) else {
-            return .error(status: 409, message: "Workflow is not processable")
+            return .failure(.error(status: 409, message: "Workflow is not processable"))
         }
 
         let llmResolution: WorkflowLLMResolution
@@ -954,11 +1052,11 @@ final class APIHandlers: @unchecked Sendable {
             do {
                 llmResolution = try resolveLLMOverrides(for: workflow, payload: payload)
             } catch WorkflowLLMOverrideError.unknownProvider {
-                return .error(status: 400, message: "Unknown provider")
+                return .failure(.error(status: 400, message: "Unknown provider"))
             } catch WorkflowLLMOverrideError.unsupportedModel {
-                return .error(status: 400, message: "Model is not supported by provider")
+                return .failure(.error(status: 400, message: "Model is not supported by provider"))
             } catch {
-                return .error(status: 500, message: "Workflow override resolution failed")
+                return .failure(.error(status: 500, message: "Workflow override resolution failed"))
             }
         }
 
@@ -973,19 +1071,19 @@ final class APIHandlers: @unchecked Sendable {
                 cloudModelOverride: llmResolution.model
             )
 
-            return .json(WorkflowProcessResponse(
+            return .success(WorkflowProcessOutcome(
                 text: processedText,
-                source_text: sourceText,
-                workflow_id: workflow.id.uuidString,
-                workflow_name: workflow.name,
+                sourceText: sourceText,
+                workflowId: workflow.id.uuidString,
+                workflowName: workflow.name,
                 provider: llmResolution.provider,
                 model: llmResolution.model,
-                processing_time: Date().timeIntervalSince(start)
+                processingTime: Date().timeIntervalSince(start)
             ))
         } catch let error as LLMError {
-            return .error(status: statusCode(for: error), message: "Workflow processing failed: \(error.localizedDescription)")
+            return .failure(.error(status: statusCode(for: error), message: "Workflow processing failed: \(error.localizedDescription)"))
         } catch {
-            return .error(status: 500, message: "Workflow processing failed: \(error.localizedDescription)")
+            return .failure(.error(status: 500, message: "Workflow processing failed: \(error.localizedDescription)"))
         }
     }
 
@@ -1101,6 +1199,14 @@ final class APIHandlers: @unchecked Sendable {
     private func cleaned(_ string: String?) -> String? {
         let trimmed = string?.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed?.isEmpty == false ? trimmed : nil
+    }
+
+    private func multipartValue(named name: String, in parts: [MultipartPart]) -> String? {
+        guard let part = parts.first(where: { $0.name == name }),
+              let value = String(data: part.data, encoding: .utf8) else {
+            return nil
+        }
+        return cleaned(value)
     }
 
     // MARK: - POST /v1/dictation/start
