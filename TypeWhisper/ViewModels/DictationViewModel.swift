@@ -205,6 +205,7 @@ final class DictationViewModel: ObservableObject {
     private var forcedWorkflowId: UUID?
     private var capturedActiveApp: (name: String?, bundleId: String?, url: String?)?
     private var capturedSelectedText: String?
+    private var capturedFocusedTextElement: AXUIElement?
 
     private var cancellables = Set<AnyCancellable>()
     private var recordingTimer: Timer?
@@ -503,9 +504,10 @@ final class DictationViewModel: ObservableObject {
         state == .recording
     }
 
-    func apiStartRecording() -> UUID {
+    func apiStartRecording(skipWorkflowMatching: Bool = false) -> UUID {
         let sessionID = UUID()
         startRecording(
+            skipWorkflowMatching: skipWorkflowMatching,
             sessionID: sessionID,
             requestUptimeNanoseconds: DispatchTime.now().uptimeNanoseconds
         )
@@ -737,6 +739,7 @@ final class DictationViewModel: ObservableObject {
 
     private func startRecording(
         forcedWorkflowId: UUID? = nil,
+        skipWorkflowMatching: Bool = false,
         sessionID: UUID = UUID(),
         requestUptimeNanoseconds: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
@@ -775,6 +778,10 @@ final class DictationViewModel: ObservableObject {
         }
 
         do {
+            capturedFocusedTextElement = textInsertionService.getFocusedTextElement()
+            let startupAutoUnloadActivities = modelManager.beginAutoUnloadActivitiesForLoadedTranscriptionEngines()
+            defer { modelManager.endAutoUnloadActivities(startupAutoUnloadActivities) }
+
             audioRecordingService.selectedDeviceID = audioDeviceService.selectedDeviceID
             audioRecordingService.hasExplicitDeviceSelection = audioDeviceService.selectedDeviceUID != nil
             let selectedInputUsesBluetooth = audioDeviceService.selectedDeviceUsesBluetoothTransport
@@ -792,7 +799,6 @@ final class DictationViewModel: ObservableObject {
             )
             promptPaletteHandler.hide()
             recentTranscriptionPaletteHandler.hide()
-            modelManager.cancelAutoUnloadTimer()
             if selectedInputUsesBluetooth {
                 logger.info("Skipping recording start sound for Bluetooth input device")
             } else {
@@ -812,6 +818,7 @@ final class DictationViewModel: ObservableObject {
             isStopInFlight = false
             recordingStartTime = Date()
             startRecordingTimer()
+            startLiveStreaming(allowLiveTranscription: indicatorTranscriptPreviewEnabled || externalStreamingDisplayCount > 0)
 
             let contextStartTimestamp = CFAbsoluteTimeGetCurrent()
             // Match rule after the audio engine is live so app/context lookup does
@@ -824,6 +831,8 @@ final class DictationViewModel: ObservableObject {
             if let forcedWorkflowId,
                let forcedWorkflow = workflowService.workflows.first(where: { $0.id == forcedWorkflowId && $0.isEnabled }) {
                 applyWorkflowMatch(workflowService.forcedWorkflowMatch(for: forcedWorkflow), activeApp: activeApp)
+            } else if skipWorkflowMatching {
+                clearActiveRuleState()
             } else if let workflowMatch = workflowService.matchWorkflow(bundleIdentifier: activeApp.bundleId, url: nil) {
                 applyWorkflowMatch(workflowMatch, activeApp: activeApp)
             } else {
@@ -831,7 +840,7 @@ final class DictationViewModel: ObservableObject {
             }
             let contextMs = (CFAbsoluteTimeGetCurrent() - contextStartTimestamp) * 1000
 
-            startLiveStreaming(allowLiveTranscription: indicatorTranscriptPreviewEnabled || externalStreamingDisplayCount > 0)
+            refreshLiveStreamingIfParamsChanged()
             EventBus.shared.emit(.recordingStarted(RecordingStartedPayload(
                 appName: capturedActiveApp?.name,
                 bundleIdentifier: capturedActiveApp?.bundleId
@@ -1008,12 +1017,16 @@ final class DictationViewModel: ObservableObject {
             return
         }
 
-        let liveSessionResult = await streamingHandler.finish()
+        var shouldReleaseStreamingRecordingActivity = true
+        defer {
+            if shouldReleaseStreamingRecordingActivity {
+                streamingHandler.releaseRecordingAutoUnloadActivity()
+            }
+        }
         lastStreamingParams = nil
         stopRecordingTimer()
         let previewText = partialText.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasPreviewText = !previewText.isEmpty
-        let hasConfirmedText = hasConfirmedTranscriptionResultText(liveSessionResult)
 
         if !partialText.isEmpty {
             let elapsed = recordingStartTime.map { Date().timeIntervalSince($0) } ?? 0
@@ -1026,6 +1039,8 @@ final class DictationViewModel: ObservableObject {
 
         let stopPolicy = AudioRecordingService.StopPolicy.finalizeShortSpeech()
         var samples = await audioRecordingService.stopRecording(policy: stopPolicy)
+        let liveSessionResult = await streamingHandler.finish(finalSamples: samples)
+        let hasConfirmedText = hasConfirmedTranscriptionResultText(liveSessionResult)
         let peakLevel = audioRecordingService.peakRawAudioLevel
         let rawDuration = Double(samples.count) / AudioRecordingService.targetSampleRate
         let decision = classifyShortSpeech(
@@ -1082,7 +1097,11 @@ final class DictationViewModel: ObservableObject {
         processingPhase = String(localized: "Transcribing...")
         markActiveDictationSessionProcessingIfNeeded()
 
+        shouldReleaseStreamingRecordingActivity = false
         transcriptionTask = Task {
+            defer {
+                streamingHandler.releaseRecordingAutoUnloadActivity()
+            }
             do {
                 // Wait for browser URL resolution so URL-based profile overrides apply
                 await urlResolutionTask?.value
@@ -1197,7 +1216,9 @@ final class DictationViewModel: ObservableObject {
                         text,
                         preserveClipboard: preserveClipboard,
                         autoEnter: self.effectiveAutoEnterEnabled,
-                        outputFormat: self.effectiveOutputFormat
+                        outputFormat: self.effectiveOutputFormat,
+                        preferredElement: self.capturedFocusedTextElement,
+                        requirePreferredElementInFrontmostApplication: true
                     )
                     EventBus.shared.emit(.textInserted(TextInsertedPayload(
                         text: text,
@@ -1287,6 +1308,7 @@ final class DictationViewModel: ObservableObject {
                 showError(error.localizedDescription, category: "transcription")
                 clearActiveRuleState()
                 capturedActiveApp = nil
+                capturedFocusedTextElement = nil
                 activeAppIcon = nil
             }
             self.transcriptionTask = nil
@@ -1329,6 +1351,7 @@ final class DictationViewModel: ObservableObject {
         clearActiveRuleState()
         capturedActiveApp = nil
         capturedSelectedText = nil
+        capturedFocusedTextElement = nil
         activeAppIcon = nil
         processingPhase = nil
         actionFeedbackMessage = nil
@@ -1363,7 +1386,7 @@ final class DictationViewModel: ObservableObject {
             task: effectiveTask,
             cloudModelOverride: effectiveCloudModelOverride
         )
-        lastStreamingParams = allowLiveTranscription ? params : nil
+        lastStreamingParams = params
         streamingHandler.start(
             streamPrompt: dictionaryService.getTermsForPrompt(
                 providerId: params.engineOverrideId ?? params.providerId
@@ -1384,7 +1407,7 @@ final class DictationViewModel: ObservableObject {
     /// transcription. No-op when recording already stopped, when live streaming was
     /// disabled, or when no meaningful param changed.
     private func refreshLiveStreamingIfParamsChanged() {
-        guard state == .recording else { return }
+        guard state == .recording, !isStopInFlight else { return }
         guard let previous = lastStreamingParams else { return }
         let newParams = StreamingParamsSnapshot(
             engineOverrideId: effectiveEngineOverrideId,

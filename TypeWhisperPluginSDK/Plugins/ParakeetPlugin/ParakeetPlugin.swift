@@ -51,9 +51,30 @@ private func combinedParakeetLiveTranscript(confirmed: String, volatile: String)
 final class ParakeetPlugin: NSObject, LiveTranscriptionCapablePlugin, DictionaryTermsCapabilityProviding, TranscriptPreviewFallbackPolicyProviding, PluginSettingsActivityReporting, @unchecked Sendable {
     static let pluginId = "com.typewhisper.parakeet"
     static let pluginName = "Parakeet"
+    static let modelCacheRootEnvironmentKey = "TYPEWHISPER_FLUIDAUDIO_MODELS_DIR"
     private static let logger = Logger(subsystem: "com.typewhisper.plugin.parakeet", category: "Transcription")
     private static let shortClipConfidenceThreshold: Float = 0.55
     private static let shortClipConfidenceGateDuration: TimeInterval = 1.0
+
+    static func asrCacheDirectory(for version: ParakeetVersion) -> URL {
+        cacheDirectory(defaultDirectory: AsrModels.defaultCacheDirectory(for: version.asrModelVersion))
+    }
+
+    static func ctcCacheDirectory(for variant: CtcModelVariant) -> URL {
+        cacheDirectory(defaultDirectory: CtcModels.defaultCacheDirectory(for: variant))
+    }
+
+    private static func cacheDirectory(defaultDirectory: URL) -> URL {
+        guard let root = ProcessInfo.processInfo.environment[modelCacheRootEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !root.isEmpty
+        else {
+            return defaultDirectory
+        }
+
+        return URL(fileURLWithPath: root, isDirectory: true)
+            .appendingPathComponent(defaultDirectory.lastPathComponent, isDirectory: true)
+    }
 
     fileprivate var host: HostServices?
     fileprivate var asrManager: AsrManager?
@@ -370,8 +391,8 @@ final class ParakeetPlugin: NSObject, LiveTranscriptionCapablePlugin, Dictionary
         ctcModelState = .downloading
         do {
             applyHuggingFaceTokenToEnvironment()
-            let models = try await CtcModels.downloadAndLoad(variant: .ctc110m)
-            let cacheDir = CtcModels.defaultCacheDirectory(for: .ctc110m)
+            let cacheDir = Self.ctcCacheDirectory(for: .ctc110m)
+            let models = try await CtcModels.downloadAndLoad(to: cacheDir, variant: .ctc110m)
             let tokenizer = try await CtcTokenizer.load(from: cacheDir)
             ctcModels = models
             ctcTokenizer = tokenizer
@@ -419,7 +440,7 @@ final class ParakeetPlugin: NSObject, LiveTranscriptionCapablePlugin, Dictionary
         let vocab = CustomVocabularyContext(terms: cappedTerms)
         let blankId = ctcModels.vocabulary.count
         let spotter = CtcKeywordSpotter(models: ctcModels, blankId: blankId)
-        let ctcModelDir = CtcModels.defaultCacheDirectory(for: ctcModels.variant)
+        let ctcModelDir = Self.ctcCacheDirectory(for: ctcModels.variant)
         do {
             let rescorer = try await VocabularyRescorer.create(
                 spotter: spotter,
@@ -528,7 +549,10 @@ final class ParakeetPlugin: NSObject, LiveTranscriptionCapablePlugin, Dictionary
 
         do {
             applyHuggingFaceTokenToEnvironment()
-            let models = try await AsrModels.downloadAndLoad(version: selectedVersion.asrModelVersion)
+            let models = try await AsrModels.downloadAndLoad(
+                to: Self.asrCacheDirectory(for: selectedVersion),
+                version: selectedVersion.asrModelVersion
+            )
             downloadProgress = 0.7
 
             let manager = AsrManager(config: .default)
@@ -547,7 +571,7 @@ final class ParakeetPlugin: NSObject, LiveTranscriptionCapablePlugin, Dictionary
             host?.notifyCapabilitiesChanged()
 
             if vocabularyBoostingEnabled {
-                let cacheDir = CtcModels.defaultCacheDirectory(for: .ctc110m)
+                let cacheDir = Self.ctcCacheDirectory(for: .ctc110m)
                 if CtcModels.modelsExist(at: cacheDir) {
                     await downloadCtcModel()
                 }
@@ -586,18 +610,125 @@ final class ParakeetPlugin: NSObject, LiveTranscriptionCapablePlugin, Dictionary
         if let version = ParakeetVersion.from(modelId: savedModelId) {
             selectedVersion = version
         }
+        if let host {
+            _ = ParakeetModelDataMigration.migrateIfNeeded(
+                version: selectedVersion,
+                pluginDataDirectory: host.pluginDataDirectory
+            )
+        }
         guard allowDownloads || isModelDownloaded(version: selectedVersion) else { return }
         await loadModel()
     }
 
     private func isModelDownloaded(version: ParakeetVersion) -> Bool {
-        let cacheDir = AsrModels.defaultCacheDirectory(for: version.asrModelVersion)
+        let cacheDir = Self.asrCacheDirectory(for: version)
         return AsrModels.modelsExist(at: cacheDir, version: version.asrModelVersion)
+}
+
+enum ParakeetModelDataMigration {
+    private static let logger = Logger(subsystem: "com.typewhisper.plugin.parakeet", category: "ModelDataMigration")
+
+    static func migrateIfNeeded(
+        version: ParakeetVersion,
+        pluginDataDirectory: URL,
+        destinationDirectory: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        let destination = destinationDirectory ?? ParakeetPlugin.asrCacheDirectory(for: version)
+        if fileManager.fileExists(atPath: destination.path) {
+            return false
+        }
+
+        guard let source = sourceCandidates(
+            pluginDataDirectory: pluginDataDirectory,
+            version: version
+        ).first(where: { candidate in
+            candidate.standardizedFileURL != destination.standardizedFileURL
+                && AsrModels.modelsExist(at: candidate, version: version.asrModelVersion)
+        }) else {
+            return false
+        }
+
+        do {
+            try fileManager.createDirectory(
+                at: destination.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try fileManager.copyItem(at: source, to: destination)
+            return true
+        } catch {
+            logger.warning("Failed to migrate Parakeet model data: \(error.localizedDescription)")
+            return false
+        }
     }
 
-    // MARK: - Settings View
+    private static func sourceCandidates(
+        pluginDataDirectory: URL,
+        version: ParakeetVersion
+    ) -> [URL] {
+        let folderName = folderName(for: version)
+        var candidates = [
+            pluginDataDirectory.appendingPathComponent("models", isDirectory: true)
+                .appendingPathComponent(folderName, isDirectory: true),
+            pluginDataDirectory.appendingPathComponent("Models", isDirectory: true)
+                .appendingPathComponent(folderName, isDirectory: true),
+            pluginDataDirectory.appendingPathComponent(folderName, isDirectory: true),
+        ]
 
-    var currentSettingsActivity: PluginSettingsActivity? {
+        candidates.append(contentsOf: siblingPluginDataDirectories(for: pluginDataDirectory).flatMap { sibling in
+            [
+                sibling.appendingPathComponent("models", isDirectory: true)
+                    .appendingPathComponent(folderName, isDirectory: true),
+                sibling.appendingPathComponent("Models", isDirectory: true)
+                    .appendingPathComponent(folderName, isDirectory: true),
+                sibling.appendingPathComponent(folderName, isDirectory: true),
+            ]
+        })
+
+        var seen = Set<String>()
+        return candidates.filter { url in
+            let path = url.standardizedFileURL.path
+            return seen.insert(path).inserted
+        }
+    }
+
+    private static func folderName(for version: ParakeetVersion) -> String {
+        switch version {
+        case .v2:
+            return "parakeet-tdt-0.6b-v2"
+        case .v3:
+            return "parakeet-tdt-0.6b-v3"
+        }
+    }
+
+    private static func siblingPluginDataDirectories(for pluginDataDirectory: URL) -> [URL] {
+        let pluginId = pluginDataDirectory.lastPathComponent
+        let pluginDataRoot = pluginDataDirectory.deletingLastPathComponent()
+        let appSupportDirectory = pluginDataRoot.deletingLastPathComponent()
+        let appSupportRoot = appSupportDirectory.deletingLastPathComponent()
+
+        let siblingName: String
+        switch appSupportDirectory.lastPathComponent {
+        case "TypeWhisper":
+            siblingName = "TypeWhisper-Dev"
+        case "TypeWhisper-Dev":
+            siblingName = "TypeWhisper"
+        default:
+            return []
+        }
+
+        return [
+            appSupportRoot
+                .appendingPathComponent(siblingName, isDirectory: true)
+                .appendingPathComponent("PluginData", isDirectory: true)
+                .appendingPathComponent(pluginId, isDirectory: true)
+        ]
+    }
+}
+
+// MARK: - Settings View
+
+var currentSettingsActivity: PluginSettingsActivity? {
         switch modelState {
         case .notLoaded, .ready:
             break

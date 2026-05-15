@@ -51,6 +51,56 @@ enum PortDiscovery {
     }
 }
 
+struct HeadlessServerLaunchConfiguration: Equatable {
+    let appPath: String
+    let port: UInt16?
+    let requiresAuthentication: Bool
+
+    var executablePath: String {
+        URL(fileURLWithPath: appPath)
+            .appendingPathComponent("Contents/MacOS/TypeWhisper")
+            .path
+    }
+
+    var arguments: [String] {
+        var result = ["--headless-api"]
+        if let port {
+            result.append(contentsOf: ["--api-port", String(port)])
+        }
+        result.append(requiresAuthentication ? "--api-require-auth" : "--api-no-auth")
+        return result
+    }
+
+    static func defaultAppPath(dev: Bool) -> String {
+        dev ? "/Applications/TypeWhisper Dev.app" : "/Applications/TypeWhisper.app"
+    }
+}
+
+enum HeadlessServerLaunchError: Error, LocalizedError {
+    case executableNotFound(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .executableNotFound(let path):
+            "TypeWhisper executable not found: \(path)"
+        }
+    }
+}
+
+enum HeadlessServerLauncher {
+    static func launch(_ configuration: HeadlessServerLaunchConfiguration) throws -> Process {
+        guard FileManager.default.isExecutableFile(atPath: configuration.executablePath) else {
+            throw HeadlessServerLaunchError.executableNotFound(configuration.executablePath)
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: configuration.executablePath)
+        process.arguments = configuration.arguments
+        try process.run()
+        return process
+    }
+}
+
 private struct APIDiscoveryDocument: Decodable {
     let port: UInt16
     let token: String?

@@ -89,6 +89,69 @@ final class SetupWizardPermissionTests: XCTestCase {
         }
     }
 
+    func testAppSupportDirectoryCanBeOverriddenByEnvironment() {
+        let key = AppConstants.appSupportDirectoryEnvironmentKey
+        let original = getenv(key).map { String(cString: $0) }
+        let originalTestOverride = AppConstants.testAppSupportDirectoryOverride
+        let override = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TypeWhisperAppSupport-\(UUID().uuidString)", isDirectory: true)
+
+        AppConstants.testAppSupportDirectoryOverride = nil
+        setenv(key, override.path, 1)
+        defer {
+            AppConstants.testAppSupportDirectoryOverride = originalTestOverride
+            if let original {
+                setenv(key, original, 1)
+            } else {
+                unsetenv(key)
+            }
+        }
+
+        XCTAssertEqual(AppConstants.appSupportDirectory, override)
+    }
+
+    func testAppSupportDirectoryIgnoresBlankEnvironmentOverride() {
+        let key = AppConstants.appSupportDirectoryEnvironmentKey
+        let original = getenv(key).map { String(cString: $0) }
+        let originalTestOverride = AppConstants.testAppSupportDirectoryOverride
+
+        AppConstants.testAppSupportDirectoryOverride = nil
+        setenv(key, "   ", 1)
+        defer {
+            AppConstants.testAppSupportDirectoryOverride = originalTestOverride
+            if let original {
+                setenv(key, original, 1)
+            } else {
+                unsetenv(key)
+            }
+        }
+
+        XCTAssertEqual(AppConstants.appSupportDirectory, AppConstants.defaultAppSupportDirectory)
+    }
+
+    func testAppSupportDirectoryTestOverrideTakesPrecedenceOverEnvironment() {
+        let key = AppConstants.appSupportDirectoryEnvironmentKey
+        let original = getenv(key).map { String(cString: $0) }
+        let originalTestOverride = AppConstants.testAppSupportDirectoryOverride
+        let testOverride = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TypeWhisperTestOverride-\(UUID().uuidString)", isDirectory: true)
+        let envOverride = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TypeWhisperEnvOverride-\(UUID().uuidString)", isDirectory: true)
+
+        AppConstants.testAppSupportDirectoryOverride = testOverride
+        setenv(key, envOverride.path, 1)
+        defer {
+            AppConstants.testAppSupportDirectoryOverride = originalTestOverride
+            if let original {
+                setenv(key, original, 1)
+            } else {
+                unsetenv(key)
+            }
+        }
+
+        XCTAssertEqual(AppConstants.appSupportDirectory, testOverride)
+    }
+
     private func restore(_ value: Any?, forKey key: String) {
         if let value {
             UserDefaults.standard.set(value, forKey: key)

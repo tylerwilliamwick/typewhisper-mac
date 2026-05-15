@@ -22,6 +22,7 @@ final class TextInsertionService {
     var pasteSimulatorOverride: (() -> Void)?
     var returnSimulatorOverride: (() -> Void)?
     var captureActiveAppOverride: (() -> (name: String?, bundleId: String?, url: String?))?
+    var frontmostProcessIdentifierOverride: (() -> pid_t?)?
     var selectedTextOverride: (() -> String?)?
     var textSelectionViaCopyOverride: (() -> String?)?
 
@@ -393,7 +394,9 @@ final class TextInsertionService {
         _ text: String,
         preserveClipboard: Bool = false,
         autoEnter: Bool = false,
-        outputFormat: String? = nil
+        outputFormat: String? = nil,
+        preferredElement: AXUIElement? = nil,
+        requirePreferredElementInFrontmostApplication: Bool = false
     ) async throws -> InsertionResult {
         guard isAccessibilityGranted else {
             throw TextInsertionError.accessibilityNotGranted
@@ -405,7 +408,18 @@ final class TextInsertionService {
             outputFormat: outputFormat
         )
 
-        if preserveClipboard, !requiresPasteboardInsertion,
+        if !requiresPasteboardInsertion,
+           let preferredElement,
+           (!requirePreferredElementInFrontmostApplication || isElementInFrontmostApplication(preferredElement)),
+           insertTextAtAndVerifyChange(element: preferredElement, text: text) {
+            if hadFocusedTextField {
+                try? await Task.sleep(for: .milliseconds(50))
+                simulateReturn()
+            }
+            return .pasted
+        }
+
+        if !requiresPasteboardInsertion,
            let focusedElement = getFocusedTextElement(),
            insertTextAtAndVerifyChange(element: focusedElement, text: text) {
             if hadFocusedTextField {
@@ -439,6 +453,22 @@ final class TextInsertionService {
         }
 
         return .pasted
+    }
+
+    private func frontmostProcessIdentifier() -> pid_t? {
+        if let frontmostProcessIdentifierOverride {
+            return frontmostProcessIdentifierOverride()
+        }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier
+    }
+
+    private func isElementInFrontmostApplication(_ element: AXUIElement) -> Bool {
+        var elementPid = pid_t()
+        guard AXUIElementGetPid(element, &elementPid) == .success,
+              let frontmostPid = frontmostProcessIdentifier() else {
+            return false
+        }
+        return elementPid == frontmostPid
     }
 
     func focusedElementPosition() -> CGPoint? {

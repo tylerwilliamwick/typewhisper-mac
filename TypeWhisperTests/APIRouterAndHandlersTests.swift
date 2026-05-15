@@ -22,6 +22,22 @@ private func rtfAttributedStringContainsFontTrait(
 final class APIRouterAndHandlersTests: XCTestCase {
     private struct GenericWorkflowProcessError: Error {}
 
+    @MainActor
+    private func waitForAutoUnloadCount(
+        _ expectedCount: Int,
+        timeoutMilliseconds: Int = 1_000,
+        pollIntervalMilliseconds: Int = 50,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        count: @MainActor () -> Int
+    ) async throws {
+        let attempts = max(1, timeoutMilliseconds / pollIntervalMilliseconds)
+        for _ in 0..<attempts where count() != expectedCount {
+            try await Task.sleep(for: .milliseconds(pollIntervalMilliseconds))
+        }
+        XCTAssertEqual(count(), expectedCount, file: file, line: line)
+    }
+
     @objc(APIRouterMockLLMProviderPlugin)
     private final class MockLLMProviderPlugin: NSObject, LLMProviderPlugin, LLMProviderSetupStatusProviding, LLMTemperatureControllableProvider, PluginSettingsActivityReporting, @unchecked Sendable {
         static var pluginId: String { "com.typewhisper.mock.llm" }
@@ -126,6 +142,147 @@ final class APIRouterAndHandlersTests: XCTestCase {
             }
             if restoreMakesAvailable {
                 available = true
+            }
+        }
+    }
+
+    @objc(APIRouterMockTranscriptionEnginePlugin)
+    private final class MockTranscriptionEnginePlugin: NSObject, TranscriptionEnginePlugin, @unchecked Sendable {
+        static var pluginId: String { "com.typewhisper.mock.transcription" }
+        static var pluginName: String { "Mock Transcription" }
+
+        private let requestLock = NSLock()
+        var providerIdentifier = "mockTranscription"
+        var displayName = "Mock Transcription"
+        var configured = true
+        var transcribeDelayNanoseconds: UInt64 = 0
+        var transcribeError: Error?
+        nonisolated(unsafe) private var _autoUnloadCount = 0
+        nonisolated(unsafe) private var _deactivateCount = 0
+
+        var autoUnloadCount: Int {
+            requestLock.withLock { _autoUnloadCount }
+        }
+
+        var deactivateCount: Int {
+            requestLock.withLock { _deactivateCount }
+        }
+
+        required override init() {}
+
+        func activate(host: HostServices) {}
+        func deactivate() {
+            requestLock.withLock {
+                _deactivateCount += 1
+            }
+        }
+
+        var providerId: String { providerIdentifier }
+        var providerDisplayName: String { displayName }
+        var isConfigured: Bool { configured }
+        var transcriptionModels: [PluginModelInfo] {
+            [PluginModelInfo(id: "mock-transcription-model", displayName: "Mock Transcription Model")]
+        }
+        var selectedModelId: String? { "mock-transcription-model" }
+        var supportsTranslation: Bool { false }
+        var supportsStreaming: Bool { false }
+        var supportedLanguages: [String] { ["en"] }
+
+        func selectModel(_ modelId: String) {}
+
+        func transcribe(audio: AudioData, language: String?, translate: Bool, prompt: String?) async throws -> PluginTranscriptionResult {
+            if transcribeDelayNanoseconds > 0 {
+                try await Task.sleep(nanoseconds: transcribeDelayNanoseconds)
+            }
+            if let transcribeError {
+                throw transcribeError
+            }
+            return PluginTranscriptionResult(text: "transcribed")
+        }
+
+        func transcribe(
+            audio: AudioData,
+            language: String?,
+            translate: Bool,
+            prompt: String?,
+            onProgress: @Sendable @escaping (String) -> Bool
+        ) async throws -> PluginTranscriptionResult {
+            if transcribeDelayNanoseconds > 0 {
+                try await Task.sleep(nanoseconds: transcribeDelayNanoseconds)
+            }
+            if let transcribeError {
+                throw transcribeError
+            }
+            return PluginTranscriptionResult(text: "transcribed")
+        }
+
+        @objc func triggerAutoUnload() {
+            requestLock.withLock {
+                _autoUnloadCount += 1
+            }
+        }
+    }
+
+    private final class MockLiveTranscriptionSession: LiveTranscriptionSession, @unchecked Sendable {
+        var finishError: Error?
+
+        func appendAudio(samples: [Float]) async throws {}
+
+        func finish() async throws -> PluginTranscriptionResult {
+            if let finishError {
+                throw finishError
+            }
+            return PluginTranscriptionResult(text: "live transcribed")
+        }
+
+        func cancel() async {}
+    }
+
+    @objc(APIRouterMockLiveTranscriptionPlugin)
+    private final class MockLiveTranscriptionPlugin: NSObject, LiveTranscriptionCapablePlugin, @unchecked Sendable {
+        static var pluginId: String { "com.typewhisper.mock.live-transcription" }
+        static var pluginName: String { "Mock Live Transcription" }
+
+        private let requestLock = NSLock()
+        let session = MockLiveTranscriptionSession()
+        nonisolated(unsafe) private var _autoUnloadCount = 0
+
+        var autoUnloadCount: Int {
+            requestLock.withLock { _autoUnloadCount }
+        }
+
+        required override init() {}
+
+        func activate(host: HostServices) {}
+        func deactivate() {}
+
+        var providerId: String { "mockLiveTranscription" }
+        var providerDisplayName: String { "Mock Live Transcription" }
+        var isConfigured: Bool { true }
+        var transcriptionModels: [PluginModelInfo] {
+            [PluginModelInfo(id: "mock-live-model", displayName: "Mock Live Model")]
+        }
+        var selectedModelId: String? { "mock-live-model" }
+        var supportsTranslation: Bool { false }
+
+        func selectModel(_ modelId: String) {}
+
+        func transcribe(audio: AudioData, language: String?, translate: Bool, prompt: String?) async throws -> PluginTranscriptionResult {
+            PluginTranscriptionResult(text: "transcribed")
+        }
+
+        func createLiveTranscriptionSession(
+            language: String?,
+            translate: Bool,
+            prompt: String?,
+            onProgress: @Sendable @escaping (String) -> Bool
+        ) async throws -> any LiveTranscriptionSession {
+            session
+        }
+
+        @objc func triggerAutoUnload() {
+            requestLock.withLock {
+                _autoUnloadCount += 1
             }
         }
     }
@@ -388,6 +545,37 @@ final class APIRouterAndHandlersTests: XCTestCase {
 
         func transcribe(audio: AudioData, language: String?, translate: Bool, prompt: String?) async throws -> PluginTranscriptionResult {
             PluginTranscriptionResult(text: "transcribed", detectedLanguage: language)
+        }
+    }
+
+    @objc(APIRouterRestorableTranscriptionPlugin)
+    private final class RestorableTranscriptionPlugin: NSObject, TranscriptionEnginePlugin, @unchecked Sendable {
+        static var pluginId: String { "com.typewhisper.mock.restorable-transcription" }
+        static var pluginName: String { "Restorable Mock Transcription" }
+
+        var configured = false
+        var restoreCount = 0
+
+        required override init() {}
+
+        func activate(host: HostServices) {}
+        func deactivate() {}
+
+        var providerId: String { "restorable-mock" }
+        var providerDisplayName: String { "Restorable Mock" }
+        var isConfigured: Bool { configured }
+        var transcriptionModels: [PluginModelInfo] { [PluginModelInfo(id: "tiny", displayName: "Tiny")] }
+        var selectedModelId: String? { "tiny" }
+        func selectModel(_ modelId: String) {}
+        var supportsTranslation: Bool { false }
+
+        func transcribe(audio: AudioData, language: String?, translate: Bool, prompt: String?) async throws -> PluginTranscriptionResult {
+            PluginTranscriptionResult(text: "transcribed", detectedLanguage: language)
+        }
+
+        @objc func triggerRestoreModel() {
+            restoreCount += 1
+            configured = true
         }
     }
 
@@ -873,7 +1061,6 @@ final class APIRouterAndHandlersTests: XCTestCase {
             context = nil
             TestSupport.remove(appSupportDirectory)
         }
-
         context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory)
         let workflow = try XCTUnwrap(context?.workflowService.addWorkflow(
             name: "Clean Notes",
@@ -900,7 +1087,6 @@ final class APIRouterAndHandlersTests: XCTestCase {
             context = nil
             TestSupport.remove(appSupportDirectory)
         }
-
         context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory)
 
         let response = try await XCTUnwrap(context?.router).route(HTTPRequest(
@@ -922,7 +1108,6 @@ final class APIRouterAndHandlersTests: XCTestCase {
             context = nil
             TestSupport.remove(appSupportDirectory)
         }
-
         context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory)
 
         let response = try await XCTUnwrap(context?.router).route(HTTPRequest(
@@ -946,7 +1131,6 @@ final class APIRouterAndHandlersTests: XCTestCase {
             context = nil
             TestSupport.remove(appSupportDirectory)
         }
-
         context = Self.makeAPIContext(appSupportDirectory: appSupportDirectory)
         _ = context?.workflowService.addWorkflow(
             name: "Duplicate Rewrite",
@@ -2768,6 +2952,63 @@ final class APIRouterAndHandlersTests: XCTestCase {
         XCTAssertEqual((json["error"] as? [String: Any])?["message"] as? String, TranscriptionEngineError.modelNotLoaded.localizedDescription)
     }
 
+    func testDictationStartCanSkipWorkflowMatching() async throws {
+        for queryParam in ["skip_workflows", "skip_workflow_matching"] {
+            let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+            var context: APIContext?
+            defer {
+                context = nil
+                TestSupport.remove(appSupportDirectory)
+            }
+
+            context = await MainActor.run {
+                Self.makeAPIContext(appSupportDirectory: appSupportDirectory, withMockTranscriptionPlugin: true)
+            }
+            let apiContext = try XCTUnwrap(context)
+            let router = apiContext.router
+
+            await MainActor.run {
+                _ = apiContext.workflowService.addWorkflow(
+                    name: "Notes Rewrite",
+                    template: .dictation,
+                    trigger: .app("com.apple.Notes"),
+                    behavior: WorkflowBehavior(settings: [
+                        WorkflowBehavior.inputLanguageSettingKey: "de"
+                    ])
+                )
+                apiContext.audioRecordingService.hasMicrophonePermissionOverride = true
+                apiContext.audioRecordingService.inputAvailabilityOverride = { _ in true }
+                apiContext.audioRecordingService.startRecordingOverride = {}
+                apiContext.audioRecordingService.stopRecordingOverride = { _ in [] }
+                apiContext.textInsertionService.captureActiveAppOverride = {
+                    ("Notes", "com.apple.Notes", nil)
+                }
+                apiContext.textInsertionService.selectedTextOverride = { nil }
+            }
+
+            let response = await router.route(
+                HTTPRequest(
+                    method: "POST",
+                    path: "/v1/dictation/start",
+                    queryParams: [queryParam: "1"],
+                    headers: [:],
+                    body: Data()
+                )
+            )
+            let json = try Self.jsonObject(response)
+
+            XCTAssertEqual(response.status, 200)
+            XCTAssertEqual(json["status"] as? String, "recording")
+            await MainActor.run {
+                XCTAssertNil(apiContext.dictationViewModel.activeRuleName)
+            }
+
+            _ = await router.route(
+                HTTPRequest(method: "POST", path: "/v1/dictation/stop", queryParams: [:], headers: [:], body: Data())
+            )
+        }
+    }
+
     func testDictationEndpointsReturnSessionIDAndCompletedTranscription() async throws {
         let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
         let historyEnabledKey = UserDefaultsKeys.historyEnabled
@@ -3018,6 +3259,117 @@ final class APIRouterAndHandlersTests: XCTestCase {
 
         XCTAssertTrue(didSimulateReturn)
         XCTAssertEqual(pasteboard.string(forType: .string), "Hello")
+    }
+
+    @MainActor
+    func testPlainTextUsesPreferredAccessibilityElementWhenAvailable() async throws {
+        let service = TextInsertionService()
+        let pasteboard = NSPasteboard.withUniqueName()
+        let preferredElement = AXUIElementCreateSystemWide()
+        service.accessibilityGrantedOverride = true
+        service.pasteboardProvider = { pasteboard }
+        service.focusedTextElementOverride = { nil }
+
+        var stateReadCount = 0
+        service.focusedTextStateOverride = { element in
+            XCTAssertEqual(element, preferredElement)
+            defer { stateReadCount += 1 }
+            if stateReadCount == 0 {
+                return (value: "", selectedText: nil, selectedRange: NSRange(location: 0, length: 0))
+            }
+            return (value: "Hello", selectedText: nil, selectedRange: NSRange(location: 5, length: 0))
+        }
+
+        var insertedText: String?
+        service.insertTextAtOverride = { element, text in
+            XCTAssertEqual(element, preferredElement)
+            insertedText = text
+            return true
+        }
+
+        var didSimulatePaste = false
+        service.pasteSimulatorOverride = {
+            didSimulatePaste = true
+        }
+
+        _ = try await service.insertText("Hello", preferredElement: preferredElement)
+
+        XCTAssertEqual(insertedText, "Hello")
+        XCTAssertFalse(didSimulatePaste)
+        XCTAssertNil(pasteboard.string(forType: .string))
+    }
+
+    @MainActor
+    func testPreferredAccessibilityElementCanRequireFrontmostApplicationMatch() async throws {
+        let service = TextInsertionService()
+        let pasteboard = NSPasteboard.withUniqueName()
+        let preferredElement = AXUIElementCreateSystemWide()
+        let focusedElement = AXUIElementCreateSystemWide()
+        service.accessibilityGrantedOverride = true
+        service.pasteboardProvider = { pasteboard }
+        service.frontmostProcessIdentifierOverride = { 999_999 }
+        service.focusedTextElementOverride = { focusedElement }
+
+        var insertedElements: [AXUIElement] = []
+        var stateReadCount = 0
+        service.focusedTextStateOverride = { _ in
+            defer { stateReadCount += 1 }
+            if stateReadCount == 0 {
+                return (value: "", selectedText: nil, selectedRange: NSRange(location: 0, length: 0))
+            }
+            return (value: "Hello", selectedText: nil, selectedRange: NSRange(location: 5, length: 0))
+        }
+        service.insertTextAtOverride = { element, _ in
+            insertedElements.append(element)
+            return true
+        }
+
+        _ = try await service.insertText(
+            "Hello",
+            preferredElement: preferredElement,
+            requirePreferredElementInFrontmostApplication: true
+        )
+
+        XCTAssertEqual(insertedElements, [focusedElement])
+        XCTAssertNil(pasteboard.string(forType: .string))
+    }
+
+    @MainActor
+    func testPlainTextUsesVerifiedAccessibilityInsertionWhenAvailable() async throws {
+        let service = TextInsertionService()
+        let pasteboard = NSPasteboard.withUniqueName()
+        let element = AXUIElementCreateSystemWide()
+        service.accessibilityGrantedOverride = true
+        service.pasteboardProvider = { pasteboard }
+        service.focusedTextElementOverride = { element }
+
+        var stateReadCount = 0
+        service.focusedTextStateOverride = { _ in
+            defer { stateReadCount += 1 }
+            if stateReadCount == 0 {
+                return (value: "", selectedText: nil, selectedRange: NSRange(location: 0, length: 0))
+            }
+            return (value: "Hello", selectedText: nil, selectedRange: NSRange(location: 5, length: 0))
+        }
+
+        var insertedText: String?
+        service.insertTextAtOverride = { _, text in
+            insertedText = text
+            return true
+        }
+
+        var didSimulatePaste = false
+        service.pasteSimulatorOverride = {
+            didSimulatePaste = true
+        }
+
+        pasteboard.clearContents()
+
+        _ = try await service.insertText("Hello")
+
+        XCTAssertEqual(insertedText, "Hello")
+        XCTAssertFalse(didSimulatePaste)
+        XCTAssertNil(pasteboard.string(forType: .string))
     }
 
     @MainActor
@@ -4657,6 +5009,7 @@ final class APIRouterAndHandlersTests: XCTestCase {
 
         let memoryRetriever = MemoryRetrieverSpy()
         let service = PromptProcessingService()
+        service.processActivityManager = ProcessActivityManagerSpy()
         service.memoryService = memoryRetriever
 
         _ = try await service.process(
@@ -4721,6 +5074,7 @@ final class APIRouterAndHandlersTests: XCTestCase {
 
         let memoryRetriever = MemoryRetrieverSpy()
         let service = PromptProcessingService()
+        service.processActivityManager = ProcessActivityManagerSpy()
         service.memoryService = memoryRetriever
 
         let behavior = WorkflowBehavior(
@@ -5109,6 +5463,8 @@ final class APIRouterAndHandlersTests: XCTestCase {
         let modelManager = ModelManagerService()
         let service = PromptProcessingService()
         service.modelManagerService = modelManager
+        service.processActivityManager = ProcessActivityManagerSpy()
+        service.processActivityManager = ProcessActivityManagerSpy()
 
         let result = try await service.process(
             prompt: "Fix grammar",
@@ -5117,8 +5473,805 @@ final class APIRouterAndHandlersTests: XCTestCase {
         )
 
         XCTAssertEqual(result, "processed")
+        try await waitForAutoUnloadCount(1, count: { plugin.autoUnloadCount })
+    }
+
+    @MainActor
+    func testModelManagerAutoUnloadsRestoredLocalProviderAfterPluginStateChange() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        let originalAutoUnload = UserDefaults.standard.object(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+        defer {
+            if let originalAutoUnload {
+                UserDefaults.standard.set(originalAutoUnload, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            }
+        }
+        UserDefaults.standard.set(-1, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+
+        EventBus.shared = EventBus()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "Gemma 4 (MLX)"
+        plugin.requiresExternalCredentials = false
+        plugin.available = true
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.local-llm",
+                    name: "Mock Local LLM",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockLLMProviderPlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        ]
+
+        let modelManager = ModelManagerService()
+        modelManager.observePluginManager()
+
+        PluginManager.shared.notifyPluginStateChanged()
+
+        try await waitForAutoUnloadCount(1, count: { plugin.autoUnloadCount })
+    }
+
+    @MainActor
+    func testModelManagerAutoUnloadsLocalProviderLoadedDuringStartupScan() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        let originalAutoUnload = UserDefaults.standard.object(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+        defer {
+            if let originalAutoUnload {
+                UserDefaults.standard.set(originalAutoUnload, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            }
+        }
+        UserDefaults.standard.set(-1, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+
+        EventBus.shared = EventBus()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "Gemma 4 (MLX)"
+        plugin.requiresExternalCredentials = false
+        plugin.available = true
+
+        let modelManager = ModelManagerService()
+        modelManager.observePluginManager()
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.local-llm",
+                    name: "Mock Local LLM",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockLLMProviderPlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        ]
+
+        try await waitForAutoUnloadCount(1, count: { plugin.autoUnloadCount })
+    }
+
+    @MainActor
+    func testModelManagerCancelsPendingAutoUnloadWhenPluginIsRemoved() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        let originalAutoUnload = UserDefaults.standard.object(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+        defer {
+            if let originalAutoUnload {
+                UserDefaults.standard.set(originalAutoUnload, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            }
+        }
+        UserDefaults.standard.set(-1, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+
+        EventBus.shared = EventBus()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "Gemma 4 (MLX)"
+        plugin.requiresExternalCredentials = false
+        plugin.available = true
+
+        let modelManager = ModelManagerService()
+        modelManager.observePluginManager()
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.local-llm",
+                    name: "Mock Local LLM",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockLLMProviderPlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        ]
+
+        try await Task.sleep(for: .milliseconds(20))
+        PluginManager.shared.loadedPlugins = []
+
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertEqual(plugin.autoUnloadCount, 0)
+    }
+
+    @MainActor
+    func testModelManagerDoesNotRescheduleAutoUnloadWhenActivityEndsAfterPluginRemoval() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        let originalAutoUnload = UserDefaults.standard.object(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+        defer {
+            if let originalAutoUnload {
+                UserDefaults.standard.set(originalAutoUnload, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            }
+        }
+        UserDefaults.standard.set(-1, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+
+        EventBus.shared = EventBus()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "Gemma 4 (MLX)"
+        plugin.requiresExternalCredentials = false
+        plugin.available = true
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.local-llm",
+                    name: "Mock Local LLM",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockLLMProviderPlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        ]
+
+        let modelManager = ModelManagerService()
+        let activity = modelManager.beginAutoUnloadActivity(for: plugin, scheduleOnEnd: false)
+        PluginManager.shared.loadedPlugins = []
+        modelManager.endAutoUnloadActivity(activity)
+
         try await Task.sleep(for: .milliseconds(150))
-        XCTAssertEqual(plugin.autoUnloadCount, 1)
+        XCTAssertEqual(plugin.autoUnloadCount, 0)
+    }
+
+    @MainActor
+    func testPluginManagerDoesNotDisablePluginWithActiveAutoUnloadActivity() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        EventBus.shared = EventBus()
+        let modelManager = ServiceContainer.shared.modelManagerService
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let plugin = MockTranscriptionEnginePlugin()
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.transcription",
+                    name: "Mock Transcription",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockTranscriptionEnginePlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        ]
+
+        let activity = modelManager.beginAutoUnloadActivity(for: plugin, scheduleOnEnd: false)
+        defer {
+            modelManager.endAutoUnloadActivity(activity)
+            modelManager.cancelAutoUnloadState(for: plugin)
+        }
+
+        PluginManager.shared.setPluginEnabled("com.typewhisper.mock.transcription", enabled: false)
+
+        XCTAssertEqual(PluginManager.shared.loadedPlugins.count, 1)
+        XCTAssertTrue(PluginManager.shared.loadedPlugins[0].isEnabled)
+        XCTAssertEqual(plugin.deactivateCount, 0)
+    }
+
+    @MainActor
+    func testPluginManagerDoesNotUnloadPluginWithActiveAutoUnloadActivity() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        EventBus.shared = EventBus()
+        let modelManager = ServiceContainer.shared.modelManagerService
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let plugin = MockTranscriptionEnginePlugin()
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.transcription",
+                    name: "Mock Transcription",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockTranscriptionEnginePlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        ]
+
+        let activity = modelManager.beginAutoUnloadActivity(for: plugin)
+        defer {
+            modelManager.endAutoUnloadActivity(activity)
+            modelManager.cancelAutoUnloadState(for: plugin)
+        }
+
+        PluginManager.shared.unloadPlugin("com.typewhisper.mock.transcription")
+
+        XCTAssertEqual(PluginManager.shared.loadedPlugins.count, 1)
+        XCTAssertEqual(PluginManager.shared.loadedPlugins[0].manifest.id, "com.typewhisper.mock.transcription")
+        XCTAssertEqual(plugin.deactivateCount, 0)
+    }
+
+    @MainActor
+    func testModelManagerAutoUnloadsAlreadyLoadedLocalProviderAfterStartupRestore() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        let originalAutoUnload = UserDefaults.standard.object(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+        defer {
+            if let originalAutoUnload {
+                UserDefaults.standard.set(originalAutoUnload, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            }
+        }
+        UserDefaults.standard.set(-1, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+
+        EventBus.shared = EventBus()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "Gemma 4 (MLX)"
+        plugin.requiresExternalCredentials = false
+        plugin.available = true
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.local-llm",
+                    name: "Mock Local LLM",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockLLMProviderPlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        ]
+
+        let modelManager = ModelManagerService()
+        modelManager.observePluginManager()
+        modelManager.restoreProviderSelection()
+
+        try await waitForAutoUnloadCount(1, count: { plugin.autoUnloadCount })
+    }
+
+    @MainActor
+    func testPromptProcessingCancelsPendingLocalProviderAutoUnloadUntilProcessingCompletes() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        let originalAutoUnload = UserDefaults.standard.object(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+        defer {
+            if let originalAutoUnload {
+                UserDefaults.standard.set(originalAutoUnload, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            }
+        }
+        UserDefaults.standard.set(-1, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+
+        EventBus.shared = EventBus()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "Gemma 4 (MLX)"
+        plugin.requiresExternalCredentials = false
+        plugin.available = true
+        plugin.processDelayNanoseconds = 250_000_000
+
+        let modelManager = ModelManagerService()
+        modelManager.observePluginManager()
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.local-llm",
+                    name: "Mock Local LLM",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockLLMProviderPlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        ]
+
+        let service = PromptProcessingService()
+        service.modelManagerService = modelManager
+        service.processActivityManager = ProcessActivityManagerSpy()
+
+        let task = Task {
+            try await service.process(
+                prompt: "Fix grammar",
+                text: "hello world",
+                providerOverride: "Gemma 4 (MLX)"
+            )
+        }
+
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(plugin.autoUnloadCount, 0)
+
+        let result = try await task.value
+        XCTAssertEqual(result, "processed")
+
+        try await waitForAutoUnloadCount(1, count: { plugin.autoUnloadCount })
+    }
+
+    @MainActor
+    func testPromptProcessingKeepsLocalProviderLoadedUntilConcurrentProcessesComplete() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        let originalAutoUnload = UserDefaults.standard.object(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+        defer {
+            if let originalAutoUnload {
+                UserDefaults.standard.set(originalAutoUnload, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            }
+        }
+        UserDefaults.standard.set(-1, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+
+        EventBus.shared = EventBus()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "Gemma 4 (MLX)"
+        plugin.requiresExternalCredentials = false
+        plugin.available = true
+        plugin.processDelayNanoseconds = 350_000_000
+
+        let modelManager = ModelManagerService()
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.local-llm",
+                    name: "Mock Local LLM",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockLLMProviderPlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        ]
+
+        let service = PromptProcessingService()
+        service.modelManagerService = modelManager
+        service.processActivityManager = ProcessActivityManagerSpy()
+
+        let firstTask = Task {
+            try await service.process(
+                prompt: "Fix grammar",
+                text: "first",
+                providerOverride: "Gemma 4 (MLX)"
+            )
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        let secondTask = Task {
+            try await service.process(
+                prompt: "Fix grammar",
+                text: "second",
+                providerOverride: "Gemma 4 (MLX)"
+            )
+        }
+
+        _ = try await firstTask.value
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(plugin.autoUnloadCount, 0)
+
+        _ = try await secondTask.value
+        try await waitForAutoUnloadCount(1, count: { plugin.autoUnloadCount })
+    }
+
+    @MainActor
+    func testModelManagerAutoUnloadsOverrideTranscriptionEngineInsteadOfSelectedEngine() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        let originalAutoUnload = UserDefaults.standard.object(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+        defer {
+            if let originalAutoUnload {
+                UserDefaults.standard.set(originalAutoUnload, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            }
+        }
+        UserDefaults.standard.set(-1, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+
+        EventBus.shared = EventBus()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let selectedPlugin = MockTranscriptionEnginePlugin()
+        selectedPlugin.providerIdentifier = "selected"
+        selectedPlugin.displayName = "Selected"
+
+        let overridePlugin = MockTranscriptionEnginePlugin()
+        overridePlugin.providerIdentifier = "override"
+        overridePlugin.displayName = "Override"
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.selected-transcription",
+                    name: "Selected Transcription",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockTranscriptionEnginePlugin"
+                ),
+                instance: selectedPlugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            ),
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.override-transcription",
+                    name: "Override Transcription",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockTranscriptionEnginePlugin"
+                ),
+                instance: overridePlugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        ]
+
+        let modelManager = ModelManagerService()
+        modelManager.selectProvider("selected")
+
+        _ = try await modelManager.transcribe(
+            audioSamples: [Float](repeating: 0, count: 16_000),
+            language: nil,
+            task: .transcribe,
+            engineOverrideId: "override",
+            cloudModelOverride: nil,
+            prompt: nil
+        )
+
+        XCTAssertEqual(selectedPlugin.autoUnloadCount, 0)
+        try await waitForAutoUnloadCount(1, count: { overridePlugin.autoUnloadCount })
+    }
+
+    @MainActor
+    func testModelManagerReschedulesAutoUnloadWhenTranscriptionThrows() async throws {
+        struct ExpectedFailure: Error {}
+
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        let originalAutoUnload = UserDefaults.standard.object(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+        defer {
+            if let originalAutoUnload {
+                UserDefaults.standard.set(originalAutoUnload, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            }
+        }
+        UserDefaults.standard.set(-1, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+
+        EventBus.shared = EventBus()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let plugin = MockTranscriptionEnginePlugin()
+        plugin.transcribeError = ExpectedFailure()
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.transcription",
+                    name: "Mock Transcription",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockTranscriptionEnginePlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        ]
+
+        let modelManager = ModelManagerService()
+        modelManager.selectProvider(plugin.providerId)
+
+        do {
+            _ = try await modelManager.transcribe(
+                audioSamples: [Float](repeating: 0, count: 16_000),
+                language: nil,
+                task: .transcribe,
+                engineOverrideId: nil,
+                cloudModelOverride: nil,
+                prompt: nil
+            )
+            XCTFail("Expected transcription to throw")
+        } catch is ExpectedFailure {
+        }
+
+        try await waitForAutoUnloadCount(1, count: { plugin.autoUnloadCount })
+    }
+
+    @MainActor
+    func testModelManagerReschedulesAutoUnloadWhenLiveTranscriptionFinishThrows() async throws {
+        struct ExpectedFailure: Error {}
+
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        let originalAutoUnload = UserDefaults.standard.object(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+        defer {
+            if let originalAutoUnload {
+                UserDefaults.standard.set(originalAutoUnload, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            }
+        }
+        UserDefaults.standard.set(-1, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+
+        EventBus.shared = EventBus()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let plugin = MockLiveTranscriptionPlugin()
+        plugin.session.finishError = ExpectedFailure()
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.live-transcription",
+                    name: "Mock Live Transcription",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockLiveTranscriptionPlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        ]
+
+        let modelManager = ModelManagerService()
+        modelManager.selectProvider(plugin.providerId)
+
+        let optionalHandle = try await modelManager.createLiveTranscriptionSession(
+            languageSelection: .auto,
+            task: .transcribe,
+            engineOverrideId: nil,
+            cloudModelOverride: nil,
+            prompt: nil,
+            onProgress: { _ in true }
+        )
+        let handle = try XCTUnwrap(optionalHandle)
+
+        do {
+            _ = try await modelManager.finishLiveTranscriptionSession(handle, bufferedDuration: 1)
+            XCTFail("Expected live transcription finish to throw")
+        } catch is ExpectedFailure {
+        }
+
+        try await waitForAutoUnloadCount(1, count: { plugin.autoUnloadCount })
+    }
+
+    @MainActor
+    func testModelManagerDoesNotAutoUnloadRemoteProviderLoadedDuringStartupScan() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        let originalAutoUnload = UserDefaults.standard.object(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+        defer {
+            if let originalAutoUnload {
+                UserDefaults.standard.set(originalAutoUnload, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            }
+        }
+        UserDefaults.standard.set(-1, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+
+        EventBus.shared = EventBus()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "Gemini"
+        plugin.requiresExternalCredentials = true
+        plugin.available = true
+
+        let modelManager = ModelManagerService()
+        modelManager.observePluginManager()
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.llm",
+                    name: "Mock LLM",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockLLMProviderPlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        ]
+
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(plugin.autoUnloadCount, 0)
+    }
+
+    @MainActor
+    func testModelManagerDoesNotAutoUnloadDisabledLocalProviderLoadedDuringStartupScan() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        let originalAutoUnload = UserDefaults.standard.object(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+        defer {
+            if let originalAutoUnload {
+                UserDefaults.standard.set(originalAutoUnload, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            }
+        }
+        UserDefaults.standard.set(-1, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+
+        EventBus.shared = EventBus()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let plugin = MockLLMProviderPlugin()
+        plugin.configuredProviderName = "Gemma 4 (MLX)"
+        plugin.requiresExternalCredentials = false
+        plugin.available = true
+
+        let modelManager = ModelManagerService()
+        modelManager.observePluginManager()
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.local-llm",
+                    name: "Mock Local LLM",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockLLMProviderPlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: false
+            )
+        ]
+
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(plugin.autoUnloadCount, 0)
+    }
+
+    @MainActor
+    func testModelManagerAutoUnloadsConfiguredTranscriptionEngineLoadedDuringStartupScan() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        let originalAutoUnload = UserDefaults.standard.object(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+        defer {
+            if let originalAutoUnload {
+                UserDefaults.standard.set(originalAutoUnload, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            }
+        }
+        UserDefaults.standard.set(-1, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+
+        EventBus.shared = EventBus()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let plugin = MockTranscriptionEnginePlugin()
+
+        let modelManager = ModelManagerService()
+        modelManager.observePluginManager()
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.transcription",
+                    name: "Mock Transcription",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockTranscriptionEnginePlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        ]
+
+        try await waitForAutoUnloadCount(1, count: { plugin.autoUnloadCount })
+    }
+
+    @MainActor
+    func testModelManagerDoesNotAutoUnloadUnconfiguredTranscriptionEngineLoadedDuringStartupScan() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        let originalAutoUnload = UserDefaults.standard.object(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+        defer {
+            if let originalAutoUnload {
+                UserDefaults.standard.set(originalAutoUnload, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+            }
+        }
+        UserDefaults.standard.set(-1, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
+
+        EventBus.shared = EventBus()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let plugin = MockTranscriptionEnginePlugin()
+        plugin.configured = false
+
+        let modelManager = ModelManagerService()
+        modelManager.observePluginManager()
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: "com.typewhisper.mock.transcription",
+                    name: "Mock Transcription",
+                    version: "1.0.0",
+                    principalClass: "APIRouterMockTranscriptionEnginePlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        ]
+
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(plugin.autoUnloadCount, 0)
     }
 
     @MainActor
@@ -5161,6 +6314,7 @@ final class APIRouterAndHandlersTests: XCTestCase {
         let modelManager = ModelManagerService()
         let service = PromptProcessingService()
         service.modelManagerService = modelManager
+        service.processActivityManager = ProcessActivityManagerSpy()
 
         let result = try await service.process(
             prompt: "Fix grammar",
@@ -5676,6 +6830,63 @@ final class APIRouterAndHandlersTests: XCTestCase {
         let json = try Self.jsonObject(response)
         let message = (json["error"] as? [String: Any])?["message"] as? String ?? ""
         XCTAssertTrue(message.contains("not configured"), "Expected 'not configured' in message, got: \(message)")
+    }
+
+    @MainActor
+    func testTranscribeRestoresUnconfiguredCachedEngineOverrideWithoutAwaitDownload() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+
+        MockTranscriptionPlugin.reset()
+        let context = Self.makeAPIContext(
+            appSupportDirectory: appSupportDirectory,
+            withMockTranscriptionPlugin: true
+        )
+
+        let restorable = RestorableTranscriptionPlugin()
+        let restorableManifest = PluginManifest(
+            id: "com.typewhisper.mock.restorable-transcription",
+            name: "Restorable Mock Transcription",
+            version: "1.0.0",
+            principalClass: "APIRouterRestorableTranscriptionPlugin"
+        )
+        PluginManager.shared.loadedPlugins.append(
+            LoadedPlugin(
+                manifest: restorableManifest,
+                instance: restorable,
+                bundle: Bundle.main,
+                sourceURL: appSupportDirectory,
+                isEnabled: true
+            )
+        )
+
+        let wavData = WavEncoder.encode(Array(repeating: Float(0), count: 1600))
+        let boundary = "TestBoundary-\(UUID().uuidString)"
+        var body = Data()
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"test.wav\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
+        body.append(wavData)
+        body.append("\r\n".data(using: .utf8)!)
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"engine\"\r\n\r\n".data(using: .utf8)!)
+        body.append("restorable-mock\r\n".data(using: .utf8)!)
+        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
+
+        let response = await context.router.route(
+            HTTPRequest(
+                method: "POST",
+                path: "/v1/transcribe",
+                queryParams: [:],
+                headers: ["content-type": "multipart/form-data; boundary=\(boundary)"],
+                body: body
+            )
+        )
+        let json = try Self.jsonObject(response)
+
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(json["text"] as? String, "transcribed")
+        XCTAssertEqual(restorable.restoreCount, 1)
     }
 
     @MainActor

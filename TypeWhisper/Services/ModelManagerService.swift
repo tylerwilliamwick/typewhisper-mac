@@ -30,6 +30,7 @@ final class ModelManagerService: ObservableObject {
     struct LiveTranscriptionSessionHandle: Sendable {
         let providerId: String
         let session: any LiveTranscriptionSession
+        fileprivate let autoUnloadActivity: AutoUnloadActivity?
     }
 
     private final class AutoUnloadTarget {
@@ -40,6 +41,13 @@ final class ModelManagerService: ObservableObject {
         }
     }
 
+    struct AutoUnloadActivity: Sendable {
+        fileprivate let plugin: any TypeWhisperPlugin
+        fileprivate let key: ObjectIdentifier
+        fileprivate let id: UUID
+        fileprivate let scheduleOnEnd: Bool
+    }
+
     @Published private(set) var selectedProviderId: String?
 
     @Published var autoUnloadSeconds: Int {
@@ -47,11 +55,13 @@ final class ModelManagerService: ObservableObject {
             UserDefaults.standard.set(autoUnloadSeconds, forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
             cancelAutoUnloadTimer()
             scheduleAutoUnloadIfNeeded()
+            scheduleAutoUnloadForLoadedProviders()
         }
     }
 
     private var autoUnloadTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var autoUnloadTargets: [ObjectIdentifier: AutoUnloadTarget] = [:]
+    private var autoUnloadActiveActivities: [ObjectIdentifier: Set<UUID>] = [:]
     private var cancellables = Set<AnyCancellable>()
 
     private let providerKey = UserDefaultsKeys.selectedEngine
@@ -131,9 +141,14 @@ final class ModelManagerService: ObservableObject {
             .sink { [weak self] _ in
                 guard let self else { return }
                 self.restoreProviderSelection()
+                self.pruneAutoUnloadStateForInactivePlugins()
+                self.scheduleAutoUnloadForLoadedProviders()
                 self.objectWillChange.send()
             }
             .store(in: &cancellables)
+
+        pruneAutoUnloadStateForInactivePlugins()
+        scheduleAutoUnloadForLoadedProviders()
     }
 
     var supportsTranslation: Bool {
@@ -216,15 +231,20 @@ final class ModelManagerService: ObservableObject {
     /// Re-validate provider selection after plugins have been loaded.
     /// If the selected plugin is missing, fall back to the first available engine.
     func restoreProviderSelection() {
+        guard let pluginManager = PluginManager.shared else {
+            clearProviderSelection()
+            return
+        }
+
         if let providerId = selectedProviderId,
-           let engine = PluginManager.shared.transcriptionEngine(for: providerId),
+           let engine = pluginManager.transcriptionEngine(for: providerId),
            canUseForTranscription(engine) {
             return
         }
         // Selected provider doesn't exist - find a fallback
-        if let fallback = PluginManager.shared.transcriptionEngines.first(where: { $0.isConfigured && canUseForTranscription($0) }) {
+        if let fallback = pluginManager.transcriptionEngines.first(where: { $0.isConfigured && canUseForTranscription($0) }) {
             selectProvider(fallback.providerId)
-        } else if let anyEngine = PluginManager.shared.transcriptionEngines.first(where: { canUseForTranscription($0) }) {
+        } else if let anyEngine = pluginManager.transcriptionEngines.first(where: { canUseForTranscription($0) }) {
             selectProvider(anyEngine.providerId)
         } else {
             clearProviderSelection()
@@ -314,6 +334,14 @@ final class ModelManagerService: ObservableObject {
             )
         }
 
+        let autoUnloadActivity = beginAutoUnloadActivity(for: plugin)
+        var shouldEndAutoUnloadActivity = true
+        defer {
+            if shouldEndAutoUnloadActivity {
+                endAutoUnloadActivity(autoUnloadActivity)
+            }
+        }
+
         if !plugin.isConfigured {
             await triggerRestoreModel(plugin)
         }
@@ -346,18 +374,23 @@ final class ModelManagerService: ObservableObject {
                 onProgress: onProgress
             )
         }
-        return LiveTranscriptionSessionHandle(providerId: providerId, session: session)
+        shouldEndAutoUnloadActivity = false
+        return LiveTranscriptionSessionHandle(
+            providerId: providerId,
+            session: session,
+            autoUnloadActivity: autoUnloadActivity
+        )
     }
 
     func finishLiveTranscriptionSession(
         _ handle: LiveTranscriptionSessionHandle,
         bufferedDuration: Double
     ) async throws -> TranscriptionResult {
+        defer { endAutoUnloadActivity(handle.autoUnloadActivity) }
+
         let startTime = CFAbsoluteTimeGetCurrent()
         let result = try await handle.session.finish()
         let processingTime = CFAbsoluteTimeGetCurrent() - startTime
-
-        scheduleAutoUnloadIfNeeded()
 
         return TranscriptionResult(
             text: result.text,
@@ -367,6 +400,11 @@ final class ModelManagerService: ObservableObject {
             engineUsed: handle.providerId,
             segments: Self.transcriptionSegments(from: result.segments)
         )
+    }
+
+    func cancelLiveTranscriptionSession(_ handle: LiveTranscriptionSessionHandle) async {
+        await handle.session.cancel()
+        endAutoUnloadActivity(handle.autoUnloadActivity)
     }
 
     func transcribe(
@@ -408,6 +446,9 @@ final class ModelManagerService: ObservableObject {
             )
         }
 
+        let autoUnloadActivity = beginAutoUnloadActivity(for: plugin)
+        defer { endAutoUnloadActivity(autoUnloadActivity) }
+
         if !plugin.isConfigured {
             await triggerRestoreModel(plugin)
         }
@@ -430,8 +471,6 @@ final class ModelManagerService: ObservableObject {
         )
 
         let processingTime = CFAbsoluteTimeGetCurrent() - startTime
-
-        scheduleAutoUnloadIfNeeded()
 
         return TranscriptionResult(
             text: result.text,
@@ -485,6 +524,9 @@ final class ModelManagerService: ObservableObject {
             )
         }
 
+        let autoUnloadActivity = beginAutoUnloadActivity(for: plugin)
+        defer { endAutoUnloadActivity(autoUnloadActivity) }
+
         if !plugin.isConfigured {
             await triggerRestoreModel(plugin)
         }
@@ -508,8 +550,6 @@ final class ModelManagerService: ObservableObject {
         )
 
         let processingTime = CFAbsoluteTimeGetCurrent() - startTime
-
-        scheduleAutoUnloadIfNeeded()
 
         return TranscriptionResult(
             text: result.text,
@@ -525,7 +565,8 @@ final class ModelManagerService: ObservableObject {
 
     func scheduleAutoUnloadIfNeeded() {
         guard let providerId = selectedProviderId,
-              let plugin = PluginManager.shared.transcriptionEngine(for: providerId),
+              let pluginManager = PluginManager.shared,
+              let plugin = pluginManager.transcriptionEngine(for: providerId),
               plugin.isConfigured else { return }
 
         scheduleAutoUnloadIfNeeded(for: plugin)
@@ -534,6 +575,9 @@ final class ModelManagerService: ObservableObject {
     func scheduleAutoUnloadIfNeeded(for plugin: any TypeWhisperPlugin) {
         guard let nsPlugin = plugin as? NSObject else { return }
         let key = ObjectIdentifier(nsPlugin)
+        guard autoUnloadActiveActivities[key]?.isEmpty != false else { return }
+        guard isPluginActiveForAutoUnload(key: key) else { return }
+        guard hasAutoUnloadSelector(plugin) else { return }
 
         autoUnloadTasks[key]?.cancel()
         autoUnloadTasks[key] = nil
@@ -556,12 +600,163 @@ final class ModelManagerService: ObservableObject {
         }
     }
 
+    private func scheduleAutoUnloadForLoadedProviders() {
+        pruneAutoUnloadStateForInactivePlugins()
+        scheduleAutoUnloadForLoadedTranscriptionEngines()
+        scheduleAutoUnloadForLoadedLocalLLMProviders()
+    }
+
+    private func scheduleAutoUnloadForLoadedTranscriptionEngines() {
+        guard let pluginManager = PluginManager.shared else { return }
+        for plugin in pluginManager.transcriptionEngines
+            where shouldAutoUnloadTranscriptionEngine(plugin) {
+            scheduleAutoUnloadIfNeeded(for: plugin)
+        }
+    }
+
+    func beginAutoUnloadActivitiesForLoadedTranscriptionEngines() -> [AutoUnloadActivity] {
+        pruneAutoUnloadStateForInactivePlugins()
+        guard let pluginManager = PluginManager.shared else { return [] }
+        return pluginManager.transcriptionEngines
+            .filter { shouldAutoUnloadTranscriptionEngine($0) }
+            .compactMap { beginAutoUnloadActivity(for: $0) }
+    }
+
+    func endAutoUnloadActivities(_ activities: [AutoUnloadActivity]) {
+        for activity in activities {
+            endAutoUnloadActivity(activity)
+        }
+    }
+
+    private func shouldAutoUnloadTranscriptionEngine(_ plugin: any TranscriptionEnginePlugin) -> Bool {
+        guard plugin.isConfigured, canUseForTranscription(plugin) else {
+            return false
+        }
+        return hasAutoUnloadSelector(plugin)
+    }
+
+    private func scheduleAutoUnloadForLoadedLocalLLMProviders() {
+        guard let pluginManager = PluginManager.shared else { return }
+        for plugin in pluginManager.llmProviders
+            where shouldAutoUnloadLocalLLMProvider(plugin) {
+            scheduleAutoUnloadIfNeeded(for: plugin)
+        }
+    }
+
+    private func shouldAutoUnloadLocalLLMProvider(_ plugin: any LLMProviderPlugin) -> Bool {
+        guard plugin.isAvailable,
+              let setupStatus = plugin as? any LLMProviderSetupStatusProviding else {
+            return false
+        }
+        return !setupStatus.requiresExternalCredentials && hasAutoUnloadSelector(plugin)
+    }
+
+    private func hasAutoUnloadSelector(_ plugin: any TypeWhisperPlugin) -> Bool {
+        guard let nsPlugin = plugin as? NSObject else { return false }
+        return nsPlugin.responds(to: NSSelectorFromString("triggerAutoUnload"))
+    }
+
     func cancelAutoUnloadTimer() {
         for task in autoUnloadTasks.values {
             task.cancel()
         }
         autoUnloadTasks.removeAll()
         autoUnloadTargets.removeAll()
+    }
+
+    func cancelAutoUnloadTimer(for plugin: any TypeWhisperPlugin) {
+        guard let nsPlugin = plugin as? NSObject else { return }
+        let key = ObjectIdentifier(nsPlugin)
+        autoUnloadTasks[key]?.cancel()
+        autoUnloadTasks[key] = nil
+        autoUnloadTargets[key] = nil
+    }
+
+    func cancelAutoUnloadState(for plugin: any TypeWhisperPlugin) {
+        guard let nsPlugin = plugin as? NSObject else { return }
+        let key = ObjectIdentifier(nsPlugin)
+        autoUnloadTasks[key]?.cancel()
+        autoUnloadTasks[key] = nil
+        autoUnloadTargets[key] = nil
+        autoUnloadActiveActivities[key] = nil
+    }
+
+    func hasActiveAutoUnloadActivity(for plugin: any TypeWhisperPlugin) -> Bool {
+        guard let nsPlugin = plugin as? NSObject else { return false }
+        let key = ObjectIdentifier(nsPlugin)
+        return autoUnloadActiveActivities[key]?.isEmpty == false
+    }
+
+    @discardableResult
+    func beginAutoUnloadActivity(
+        for plugin: any TypeWhisperPlugin,
+        scheduleOnEnd: Bool = true
+    ) -> AutoUnloadActivity? {
+        guard let nsPlugin = plugin as? NSObject else { return nil }
+        let key = ObjectIdentifier(nsPlugin)
+        let id = UUID()
+
+        autoUnloadActiveActivities[key, default: []].insert(id)
+        cancelAutoUnloadTimer(for: plugin)
+
+        return AutoUnloadActivity(plugin: plugin, key: key, id: id, scheduleOnEnd: scheduleOnEnd)
+    }
+
+    func endAutoUnloadActivity(_ activity: AutoUnloadActivity?) {
+        guard let activity else { return }
+        guard var activeActivities = autoUnloadActiveActivities[activity.key],
+              activeActivities.remove(activity.id) != nil else {
+            return
+        }
+
+        if activeActivities.isEmpty {
+            autoUnloadActiveActivities[activity.key] = nil
+            if activity.scheduleOnEnd, isPluginActiveForAutoUnload(key: activity.key) {
+                scheduleAutoUnloadIfNeeded(for: activity.plugin)
+            }
+        } else {
+            autoUnloadActiveActivities[activity.key] = activeActivities
+        }
+    }
+
+    private func isPluginActiveForAutoUnload(key: ObjectIdentifier) -> Bool {
+        guard let pluginManager = PluginManager.shared else { return false }
+        return pluginManager.loadedPlugins.contains { loadedPlugin in
+            guard loadedPlugin.isEnabled,
+                  loadedPlugin.isRuntimeLoaded,
+                  let nsPlugin = loadedPlugin.instance as? NSObject else {
+                return false
+            }
+            return ObjectIdentifier(nsPlugin) == key
+        }
+    }
+
+    private func pruneAutoUnloadStateForInactivePlugins() {
+        guard let pluginManager = PluginManager.shared else {
+            cancelAutoUnloadTimer()
+            autoUnloadActiveActivities.removeAll()
+            return
+        }
+        let activeKeys = Set(
+            pluginManager.loadedPlugins.compactMap { loadedPlugin -> ObjectIdentifier? in
+                guard loadedPlugin.isEnabled,
+                      loadedPlugin.isRuntimeLoaded,
+                      let nsPlugin = loadedPlugin.instance as? NSObject else {
+                    return nil
+                }
+                return ObjectIdentifier(nsPlugin)
+            }
+        )
+
+        let knownKeys = Set(autoUnloadTasks.keys)
+            .union(autoUnloadTargets.keys)
+            .union(autoUnloadActiveActivities.keys)
+        for key in knownKeys where !activeKeys.contains(key) {
+            autoUnloadTasks[key]?.cancel()
+            autoUnloadTasks[key] = nil
+            autoUnloadTargets[key] = nil
+            autoUnloadActiveActivities[key] = nil
+        }
     }
 
     private func performAutoUnload(for key: ObjectIdentifier) {
@@ -750,7 +945,12 @@ final class ModelManagerService: ObservableObject {
         nsPlugin.perform(NSSelectorFromString("triggerRestoreModel"))
         // Poll until model is loaded (up to 30s)
         for _ in 0..<300 {
-            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(100))
+            } catch {
+                return
+            }
             if plugin.isConfigured { return }
         }
     }

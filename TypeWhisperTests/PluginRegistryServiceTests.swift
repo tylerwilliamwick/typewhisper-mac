@@ -665,4 +665,402 @@ final class PluginRegistryServiceTests: XCTestCase {
         XCTAssertEqual(service.fetchState, .loaded)
         XCTAssertEqual(service.registry.map(\.id), ["com.typewhisper.cached"])
     }
+
+    @MainActor
+    func testInstallFromFileKeepsExistingBundleWhenPluginIsActive() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory(prefix: "PluginRegistryAppSupport")
+        let cacheDirectory = try TestSupport.makeTemporaryDirectory(prefix: "PluginRegistryCache")
+        let incomingDirectory = try TestSupport.makeTemporaryDirectory(prefix: "PluginRegistryIncoming")
+        let modelManager = ServiceContainer.shared.modelManagerService
+        let previousPluginManager: PluginManager? = PluginManager.shared
+        defer {
+            PluginManager.shared = previousPluginManager ?? PluginManager(appSupportDirectory: appSupportDirectory)
+            TestSupport.remove(appSupportDirectory)
+            TestSupport.remove(cacheDirectory)
+            TestSupport.remove(incomingDirectory)
+        }
+
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let pluginId = "com.typewhisper.active-install"
+        let existingBundleURL = try makePluginBundle(
+            at: PluginManager.shared.pluginsDirectory,
+            bundleName: "ActiveInstall.bundle",
+            pluginId: pluginId,
+            pluginName: "Active Install Plugin"
+        )
+        let incomingBundleURL = try makePluginBundle(
+            at: incomingDirectory,
+            bundleName: "ActiveInstall.bundle",
+            pluginId: pluginId,
+            pluginName: "Active Install Plugin",
+            version: "2.0.0"
+        )
+        let plugin = ActiveInstallPlugin()
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: pluginId,
+                    name: "Active Install Plugin",
+                    version: "1.0.0",
+                    principalClass: "ActiveInstallPlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: existingBundleURL,
+                isEnabled: true
+            )
+        ]
+
+        let activity = modelManager.beginAutoUnloadActivity(for: plugin)
+        defer {
+            modelManager.endAutoUnloadActivity(activity)
+            modelManager.cancelAutoUnloadState(for: plugin)
+        }
+
+        let service = PluginRegistryService(
+            registryBaseURL: URL(string: "https://example.com")!,
+            cacheDirectory: cacheDirectory,
+            fetchData: { _ in throw URLError(.badServerResponse) }
+        )
+
+        do {
+            try await service.installFromFile(incomingBundleURL)
+            XCTFail("Installing over an active plugin should fail")
+        } catch {
+            XCTAssertEqual((error as NSError).domain, "PluginRegistry")
+            XCTAssertEqual((error as NSError).code, 6)
+        }
+
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: existingBundleURL.path),
+            "Failed install must not remove the currently installed bundle"
+        )
+        XCTAssertEqual(PluginManager.shared.loadedPlugins.map(\.manifest.id), [pluginId])
+    }
+
+    @MainActor
+    func testUninstallKeepsExistingBundleWhenPluginIsActive() throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory(prefix: "PluginRegistryAppSupport")
+        let cacheDirectory = try TestSupport.makeTemporaryDirectory(prefix: "PluginRegistryCache")
+        let modelManager = ServiceContainer.shared.modelManagerService
+        let previousPluginManager: PluginManager? = PluginManager.shared
+        defer {
+            PluginManager.shared = previousPluginManager ?? PluginManager(appSupportDirectory: appSupportDirectory)
+            TestSupport.remove(appSupportDirectory)
+            TestSupport.remove(cacheDirectory)
+        }
+
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+
+        let pluginId = "com.typewhisper.active-install"
+        let existingBundleURL = try makePluginBundle(
+            at: PluginManager.shared.pluginsDirectory,
+            bundleName: "ActiveInstall.bundle",
+            pluginId: pluginId,
+            pluginName: "Active Install Plugin"
+        )
+        let plugin = ActiveInstallPlugin()
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: pluginId,
+                    name: "Active Install Plugin",
+                    version: "1.0.0",
+                    principalClass: "ActiveInstallPlugin"
+                ),
+                instance: plugin,
+                bundle: Bundle.main,
+                sourceURL: existingBundleURL,
+                isEnabled: true
+            )
+        ]
+
+        let activity = modelManager.beginAutoUnloadActivity(for: plugin)
+        defer {
+            modelManager.endAutoUnloadActivity(activity)
+            modelManager.cancelAutoUnloadState(for: plugin)
+        }
+
+        let service = PluginRegistryService(
+            registryBaseURL: URL(string: "https://example.com")!,
+            cacheDirectory: cacheDirectory,
+            fetchData: { _ in throw URLError(.badServerResponse) }
+        )
+
+        service.uninstallPlugin(pluginId)
+
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: existingBundleURL.path),
+            "Uninstall must not remove a plugin while it is active"
+        )
+        XCTAssertEqual(PluginManager.shared.loadedPlugins.map(\.manifest.id), [pluginId])
+    }
+
+    @MainActor
+    func testInstallFromFileReplacesExistingBundleAndRefreshesLoadedRecord() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory(prefix: "PluginRegistryAppSupport")
+        let cacheDirectory = try TestSupport.makeTemporaryDirectory(prefix: "PluginRegistryCache")
+        let incomingDirectory = try TestSupport.makeTemporaryDirectory(prefix: "PluginRegistryIncoming")
+        let previousPluginManager: PluginManager? = PluginManager.shared
+        let pluginId = "com.typewhisper.marketplace-update"
+        defer {
+            UserDefaults.standard.removeObject(forKey: "plugin.\(pluginId).enabled")
+            PluginManager.shared = previousPluginManager ?? PluginManager(appSupportDirectory: appSupportDirectory)
+            TestSupport.remove(appSupportDirectory)
+            TestSupport.remove(cacheDirectory)
+            TestSupport.remove(incomingDirectory)
+        }
+
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+        UserDefaults.standard.set(false, forKey: "plugin.\(pluginId).enabled")
+
+        let existingBundleURL = try makePluginBundle(
+            at: PluginManager.shared.pluginsDirectory,
+            bundleName: "MarketplacePlugin.bundle",
+            pluginId: pluginId,
+            pluginName: "Marketplace Plugin",
+            version: "1.0.0"
+        )
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: pluginId,
+                    name: "Marketplace Plugin",
+                    version: "1.0.0",
+                    principalClass: "NSObject"
+                ),
+                instance: ActiveInstallPlugin(),
+                bundle: Bundle.main,
+                sourceURL: existingBundleURL,
+                isEnabled: false
+            )
+        ]
+
+        let incomingBundleURL = try makePluginBundle(
+            at: incomingDirectory,
+            bundleName: "MarketplacePlugin.bundle",
+            pluginId: pluginId,
+            pluginName: "Marketplace Plugin",
+            version: "2.0.0"
+        )
+
+        let service = PluginRegistryService(
+            registryBaseURL: URL(string: "https://example.com")!,
+            cacheDirectory: cacheDirectory,
+            fetchData: { _ in throw URLError(.badServerResponse) }
+        )
+
+        try await service.installFromFile(incomingBundleURL)
+
+        let installedManifest = try JSONDecoder().decode(
+            PluginManifest.self,
+            from: Data(contentsOf: existingBundleURL.appendingPathComponent("Contents/Resources/manifest.json"))
+        )
+        XCTAssertEqual(installedManifest.version, "2.0.0")
+        XCTAssertEqual(PluginManager.shared.loadedPlugins.map(\.manifest.version), ["2.0.0"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: incomingBundleURL.path))
+    }
+
+    @MainActor
+    func testDownloadAndInstallExtractsArchiveAndRefreshesLoadedRecord() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory(prefix: "PluginRegistryAppSupport")
+        let cacheDirectory = try TestSupport.makeTemporaryDirectory(prefix: "PluginRegistryCache")
+        let incomingDirectory = try TestSupport.makeTemporaryDirectory(prefix: "PluginRegistryIncoming")
+        let previousPluginManager: PluginManager? = PluginManager.shared
+        let pluginId = "com.typewhisper.marketplace-download"
+        defer {
+            UserDefaults.standard.removeObject(forKey: "plugin.\(pluginId).enabled")
+            PluginManager.shared = previousPluginManager ?? PluginManager(appSupportDirectory: appSupportDirectory)
+            TestSupport.remove(appSupportDirectory)
+            TestSupport.remove(cacheDirectory)
+            TestSupport.remove(incomingDirectory)
+        }
+
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+        UserDefaults.standard.set(false, forKey: "plugin.\(pluginId).enabled")
+
+        let incomingBundleURL = try makePluginBundle(
+            at: incomingDirectory,
+            bundleName: "MarketplaceDownload.bundle",
+            pluginId: pluginId,
+            pluginName: "Marketplace Download Plugin",
+            version: "1.2.3"
+        )
+        let archiveURL = try makeZipArchive(containing: incomingBundleURL, in: incomingDirectory)
+        let downloadURL = URL(string: "https://example.com/marketplace-download.zip")!
+        var requestedURL: URL?
+        var progressValues: [Double] = []
+
+        let service = PluginRegistryService(
+            registryBaseURL: URL(string: "https://example.com")!,
+            cacheDirectory: cacheDirectory,
+            fetchData: { _ in throw URLError(.badServerResponse) },
+            downloadArchive: { url, onProgress in
+                requestedURL = url
+                onProgress(0.5)
+                progressValues.append(0.5)
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/zip"]
+                )!
+                return (archiveURL, response)
+            }
+        )
+        let plugin = RegistryPlugin(
+            id: pluginId,
+            source: .official,
+            name: "Marketplace Download Plugin",
+            version: "1.2.3",
+            minHostVersion: "1.0.0",
+            sdkCompatibilityVersion: PluginSDKCompatibility.currentVersion,
+            minOSVersion: nil,
+            supportedArchitectures: nil,
+            author: "TypeWhisper",
+            description: "Marketplace ZIP install fixture",
+            category: PluginCategory.utility.rawValue,
+            categories: [PluginCategory.utility.rawValue],
+            size: 10,
+            downloadURL: downloadURL.absoluteString,
+            iconSystemName: nil,
+            requiresAPIKey: false,
+            hosting: .local,
+            descriptions: nil,
+            downloadCount: nil
+        )
+
+        await service.downloadAndInstall(plugin)
+
+        let installedBundleURL = PluginManager.shared.pluginsDirectory.appendingPathComponent("MarketplaceDownload.bundle", isDirectory: true)
+        let installedManifest = try JSONDecoder().decode(
+            PluginManifest.self,
+            from: Data(contentsOf: installedBundleURL.appendingPathComponent("Contents/Resources/manifest.json"))
+        )
+        XCTAssertEqual(requestedURL, downloadURL)
+        XCTAssertEqual(progressValues, [0.5])
+        XCTAssertEqual(installedManifest.id, pluginId)
+        XCTAssertEqual(installedManifest.version, "1.2.3")
+        XCTAssertEqual(PluginManager.shared.loadedPlugins.map(\.manifest.id), [pluginId])
+        XCTAssertEqual(PluginManager.shared.loadedPlugins.map(\.manifest.version), ["1.2.3"])
+        XCTAssertNil(service.installStates[pluginId])
+    }
+
+    @MainActor
+    func testUninstallDeletesBundlePluginDataAndEnabledPreference() throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory(prefix: "PluginRegistryAppSupport")
+        let cacheDirectory = try TestSupport.makeTemporaryDirectory(prefix: "PluginRegistryCache")
+        let previousPluginManager: PluginManager? = PluginManager.shared
+        let pluginId = "com.typewhisper.delete-data"
+        defer {
+            UserDefaults.standard.removeObject(forKey: "plugin.\(pluginId).enabled")
+            PluginManager.shared = previousPluginManager ?? PluginManager(appSupportDirectory: appSupportDirectory)
+            TestSupport.remove(appSupportDirectory)
+            TestSupport.remove(cacheDirectory)
+        }
+
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+        UserDefaults.standard.set(true, forKey: "plugin.\(pluginId).enabled")
+
+        let existingBundleURL = try makePluginBundle(
+            at: PluginManager.shared.pluginsDirectory,
+            bundleName: "DeleteData.bundle",
+            pluginId: pluginId,
+            pluginName: "Delete Data Plugin"
+        )
+        let pluginDataDirectory = appSupportDirectory
+            .appendingPathComponent("PluginData", isDirectory: true)
+            .appendingPathComponent(pluginId, isDirectory: true)
+        try FileManager.default.createDirectory(at: pluginDataDirectory, withIntermediateDirectories: true)
+        try Data("persisted".utf8).write(to: pluginDataDirectory.appendingPathComponent("state.json"))
+
+        PluginManager.shared.loadedPlugins = [
+            LoadedPlugin(
+                manifest: PluginManifest(
+                    id: pluginId,
+                    name: "Delete Data Plugin",
+                    version: "1.0.0",
+                    principalClass: "ActiveInstallPlugin"
+                ),
+                instance: ActiveInstallPlugin(),
+                bundle: Bundle.main,
+                sourceURL: existingBundleURL,
+                isEnabled: false
+            )
+        ]
+
+        let service = PluginRegistryService(
+            registryBaseURL: URL(string: "https://example.com")!,
+            cacheDirectory: cacheDirectory,
+            fetchData: { _ in throw URLError(.badServerResponse) }
+        )
+
+        service.uninstallPlugin(pluginId, deleteData: true)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: existingBundleURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pluginDataDirectory.path))
+        XCTAssertNil(UserDefaults.standard.object(forKey: "plugin.\(pluginId).enabled"))
+        XCTAssertTrue(PluginManager.shared.loadedPlugins.isEmpty)
+    }
+
+    private func makePluginBundle(
+        at directory: URL,
+        bundleName: String,
+        pluginId: String,
+        pluginName: String,
+        version: String = "1.0.0",
+        sdkCompatibilityVersion: String? = PluginSDKCompatibility.currentVersion,
+        principalClass: String = "NSObject",
+        category: String? = nil
+    ) throws -> URL {
+        let bundleURL = directory.appendingPathComponent(bundleName, isDirectory: true)
+        let resourcesURL = bundleURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+        try FileManager.default.createDirectory(at: resourcesURL, withIntermediateDirectories: true)
+
+        let manifest = PluginManifest(
+            id: pluginId,
+            name: pluginName,
+            version: version,
+            sdkCompatibilityVersion: sdkCompatibilityVersion,
+            principalClass: principalClass,
+            category: category
+        )
+        let data = try JSONEncoder().encode(manifest)
+        try data.write(to: resourcesURL.appendingPathComponent("manifest.json"))
+        return bundleURL
+    }
+
+    private func makeZipArchive(containing bundleURL: URL, in directory: URL) throws -> URL {
+        let archiveURL = directory.appendingPathComponent("\(UUID().uuidString).zip")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        process.arguments = ["-ck", "--keepParent", bundleURL.path, archiveURL.path]
+        try process.run()
+        process.waitUntilExit()
+
+        guard process.terminationStatus == 0 else {
+            throw NSError(
+                domain: "PluginRegistryServiceTests",
+                code: Int(process.terminationStatus),
+                userInfo: [NSLocalizedDescriptionKey: "Failed to create plugin ZIP archive"]
+            )
+        }
+
+        return archiveURL
+    }
+}
+
+private final class ActiveInstallPlugin: NSObject, TypeWhisperPlugin, @unchecked Sendable {
+    static var pluginId: String { "com.typewhisper.active-install" }
+    static var pluginName: String { "Active Install Plugin" }
+
+    required override init() {
+        super.init()
+    }
+
+    func activate(host: HostServices) {}
+    func deactivate() {}
 }

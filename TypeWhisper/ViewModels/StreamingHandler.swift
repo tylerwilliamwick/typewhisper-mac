@@ -4,9 +4,45 @@ import os
 private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "typewhisper-mac", category: "StreamingHandler")
 
 final class StreamingHandler: @unchecked Sendable {
+    private enum PreviewMode {
+        case idle
+        case starting
+        case disabled
+        case liveCandidate
+        case liveSession
+        case fallback
+    }
+
+    private actor AsyncOperationGate {
+        private var isLocked = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func acquire() async {
+            if !isLocked {
+                isLocked = true
+                return
+            }
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
+        }
+
+        func release() {
+            if waiters.isEmpty {
+                isLocked = false
+            } else {
+                waiters.removeFirst().resume()
+            }
+        }
+    }
+
     private struct SharedState {
         var confirmedStreamingText = ""
         var liveSessionHandle: ModelManagerService.LiveTranscriptionSessionHandle?
+        var recordingAutoUnloadActivity: ModelManagerService.AutoUnloadActivity?
+        var pendingRecordingAutoUnloadActivities: [ModelManagerService.AutoUnloadActivity] = []
+        var generation: UUID?
+        var previewMode: PreviewMode = .idle
         var sampleCursor = 0
     }
 
@@ -17,6 +53,7 @@ final class StreamingHandler: @unchecked Sendable {
     private var streamingTask: Task<Void, Never>?
     private let progressText = OSAllocatedUnfairLock(initialState: "")
     private let sharedState = OSAllocatedUnfairLock(initialState: SharedState())
+    private let liveSessionOperationGate = AsyncOperationGate()
 
     private let modelManager: ModelManagerService
     private let bufferProvider: () -> [Float]
@@ -54,11 +91,6 @@ final class StreamingHandler: @unchecked Sendable {
     ) {
         stop()
 
-        guard allowLiveTranscription else {
-            logger.info("Live transcript preview skipped: disabled")
-            return
-        }
-
         let providerId = engineOverrideId ?? selectedProviderId
         guard let providerId,
               PluginManager.shared.transcriptionEngine(for: providerId) != nil else {
@@ -66,34 +98,56 @@ final class StreamingHandler: @unchecked Sendable {
             return
         }
 
-        resetStreamingState()
+        let generation = UUID()
+        resetStreamingState(generation: generation, previewMode: allowLiveTranscription ? .starting : .disabled)
+        let recordingAutoUnloadActivity = beginProviderAutoUnloadActivity(providerId: providerId)
+        sharedState.withLock { $0.recordingAutoUnloadActivity = recordingAutoUnloadActivity }
+        guard allowLiveTranscription else {
+            logger.info("Live transcript preview skipped: disabled")
+            return
+        }
+
         onStreamingStateChange?(true)
 
         streamingTask = Task { [weak self] in
             guard let self else { return }
 
-            if let handle = try? await self.modelManager.createLiveTranscriptionSession(
-                languageSelection: languageSelection,
-                task: task,
-                engineOverrideId: engineOverrideId,
-                cloudModelOverride: cloudModelOverride,
-                prompt: streamPrompt,
-                onProgress: { [weak self] text in
-                    guard let self else { return false }
-                    let confirmed = self.progressText.withLock { $0 }
-                    let stable = Self.stabilizeText(confirmed: confirmed, new: text)
-                    self.progressText.withLock { $0 = stable }
-                    self.sharedState.withLock { $0.confirmedStreamingText = stable }
-                    Task { @MainActor [weak self] in
-                        self?.onPartialTextUpdate?(stable)
+            let supportsLiveSession = await MainActor.run {
+                self.modelManager.supportsLiveTranscriptionSession(engineOverrideId: engineOverrideId)
+            }
+
+            if supportsLiveSession {
+                self.setPreviewMode(.liveCandidate, generation: generation)
+                if let handle = try? await self.modelManager.createLiveTranscriptionSession(
+                    languageSelection: languageSelection,
+                    task: task,
+                    engineOverrideId: engineOverrideId,
+                    cloudModelOverride: cloudModelOverride,
+                    prompt: streamPrompt,
+                    onProgress: { [weak self] text in
+                        guard let self else { return false }
+                        guard self.isCurrentGeneration(generation) else { return false }
+                        let confirmed = self.progressText.withLock { $0 }
+                        let stable = Self.stabilizeText(confirmed: confirmed, new: text)
+                        self.progressText.withLock { $0 = stable }
+                        self.sharedState.withLock { $0.confirmedStreamingText = stable }
+                        Task { @MainActor [weak self] in
+                            guard self?.isCurrentGeneration(generation) == true else { return }
+                            self?.onPartialTextUpdate?(stable)
+                        }
+                        return true
                     }
-                    return true
+                ) {
+                    guard self.storeLiveSessionHandle(handle, generation: generation) else {
+                        await self.modelManager.cancelLiveTranscriptionSession(handle)
+                        return
+                    }
+                    self.setPreviewMode(.liveSession, generation: generation)
+                    logger.info("Live transcript preview using live session providerId=\(handle.providerId, privacy: .public)")
+                    await self.runLiveSessionLoop(generation: generation, stateCheck: stateCheck)
+                    await self.cancelLiveSessionIfCurrent(handle, notifyStreamingStopped: true)
+                    return
                 }
-            ) {
-                logger.info("Live transcript preview using live session providerId=\(handle.providerId, privacy: .public)")
-                self.sharedState.withLock { $0.liveSessionHandle = handle }
-                await self.runLiveSessionLoop(stateCheck: stateCheck)
-                return
             }
 
             guard self.modelManager.allowsTranscriptPreviewFallback(
@@ -102,11 +156,13 @@ final class StreamingHandler: @unchecked Sendable {
             ) else {
                 logger.info("Live transcript preview fallback skipped providerId=\(providerId, privacy: .public) reason=policy-opt-out")
                 await MainActor.run { [weak self] in
+                    guard self?.isCurrentGeneration(generation) == true else { return }
                     self?.clearStreamingState(notifyStreamingStopped: true)
                 }
                 return
             }
 
+            self.setPreviewMode(.fallback, generation: generation)
             logger.info("Live transcript preview using fallback batch providerId=\(providerId, privacy: .public)")
             await self.runFallbackLoop(
                 streamPrompt: streamPrompt,
@@ -114,31 +170,71 @@ final class StreamingHandler: @unchecked Sendable {
                 languageSelection: languageSelection,
                 task: task,
                 cloudModelOverride: cloudModelOverride,
+                generation: generation,
                 stateCheck: stateCheck
             )
         }
     }
 
     @MainActor
-    func finish() async -> TranscriptionResult? {
-        streamingTask?.cancel()
+    private func beginProviderAutoUnloadActivity(
+        providerId: String
+    ) -> ModelManagerService.AutoUnloadActivity? {
+        guard let plugin = PluginManager.shared.transcriptionEngine(for: providerId) else {
+            return nil
+        }
+        return modelManager.beginAutoUnloadActivity(for: plugin)
+    }
+
+    @MainActor
+    func finish(finalSamples: [Float]? = nil) async -> TranscriptionResult? {
+        let generation = currentGeneration()
+        deferRecordingAutoUnloadActivity(generation: generation)
+        let handle = takeLiveSessionHandle(generation: generation)
+        let task = streamingTask
         streamingTask = nil
 
-        guard let handle = sharedState.withLock({ $0.liveSessionHandle }) else {
-            clearStreamingState(notifyStreamingStopped: true)
+        guard let handle else {
+            let shouldWaitForLiveSession = shouldWaitForLiveSessionOperation(generation: generation)
+            let lateHandle = cancelStreamingGeneration(generation, notifyStreamingStopped: true)
+            task?.cancel()
+            if shouldWaitForLiveSession {
+                await waitForCurrentOperationToFinish()
+            }
+            if let lateHandle {
+                await modelManager.cancelLiveTranscriptionSession(lateHandle)
+            }
             return nil
         }
 
-        let delta = nextBufferDelta()
-
         do {
-            if !delta.samples.isEmpty {
-                try await handle.session.appendAudio(samples: delta.samples)
+            await liveSessionOperationGate.acquire()
+            task?.cancel()
+            let result: TranscriptionResult
+            do {
+                if let generation, isCurrentGeneration(generation) {
+                    let delta = if let finalSamples {
+                        bufferDeltaFromCurrentCursor(finalSamples: finalSamples)
+                    } else {
+                        bufferDeltaFromCurrentCursor()
+                    }
+                    if !delta.samples.isEmpty {
+                        try await handle.session.appendAudio(samples: delta.samples)
+                        setSampleCursor(delta.nextOffset, generation: generation)
+                    }
+                }
+                result = try await modelManager.finishLiveTranscriptionSession(
+                    handle,
+                    bufferedDuration: finalSamples.map { Double($0.count) / 16000.0 } ?? bufferedDurationProvider()
+                )
+                await liveSessionOperationGate.release()
+            } catch {
+                await liveSessionOperationGate.release()
+                throw error
             }
-            let result = try await modelManager.finishLiveTranscriptionSession(
-                handle,
-                bufferedDuration: bufferedDurationProvider()
-            )
+            guard let generation, isCurrentGeneration(generation) else {
+                return result
+            }
             clearStreamingState(notifyStreamingStopped: true)
 
             let finalText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -147,48 +243,168 @@ final class StreamingHandler: @unchecked Sendable {
             return result
         } catch {
             logger.warning("Finalizing live transcription failed: \(error.localizedDescription)")
-            await handle.session.cancel()
-            clearStreamingState(notifyStreamingStopped: true)
+            await modelManager.cancelLiveTranscriptionSession(handle)
+            if let generation, isCurrentGeneration(generation) {
+                clearStreamingState(notifyStreamingStopped: true)
+            }
             return nil
         }
     }
 
     @MainActor
     func stop() {
-        streamingTask?.cancel()
+        let task = streamingTask
         streamingTask = nil
 
-        let handle = sharedState.withLock { state in
+        let (handle, activity) = sharedState.withLock { state in
             let handle = state.liveSessionHandle
             state.liveSessionHandle = nil
-            return handle
+            let activity = state.recordingAutoUnloadActivity
+            state.recordingAutoUnloadActivity = nil
+            return (handle, activity)
         }
-        if let handle {
-            Task {
-                await handle.session.cancel()
+        if task == nil, handle == nil {
+            modelManager.endAutoUnloadActivity(activity)
+        } else if task != nil || handle != nil || activity != nil {
+            Task { [modelManager, liveSessionOperationGate] in
+                task?.cancel()
+                await liveSessionOperationGate.acquire()
+                await liveSessionOperationGate.release()
+                if let handle {
+                    await modelManager.cancelLiveTranscriptionSession(handle)
+                }
+                await MainActor.run {
+                    modelManager.endAutoUnloadActivity(activity)
+                }
             }
         }
 
         clearStreamingState(notifyStreamingStopped: true)
     }
 
-    private func runLiveSessionLoop(stateCheck: @escaping @MainActor @Sendable () -> Bool) async {
+    private func runLiveSessionLoop(
+        generation: UUID,
+        stateCheck: @escaping @MainActor @Sendable () -> Bool
+    ) async {
         while !Task.isCancelled {
             guard await stateCheck() else { break }
-            let delta = nextBufferDelta()
 
-            if !delta.samples.isEmpty,
-               let handle = sharedState.withLock({ $0.liveSessionHandle }) {
+            do {
+                await liveSessionOperationGate.acquire()
                 do {
-                    try await handle.session.appendAudio(samples: delta.samples)
+                    guard !Task.isCancelled else {
+                        await liveSessionOperationGate.release()
+                        break
+                    }
+                    guard let handle = liveSessionHandle(for: generation) else {
+                        await liveSessionOperationGate.release()
+                        break
+                    }
+                    let delta = bufferDeltaFromCurrentCursor()
+                    if !delta.samples.isEmpty {
+                        try await handle.session.appendAudio(samples: delta.samples)
+                        setSampleCursor(delta.nextOffset, generation: generation)
+                    }
+                    await liveSessionOperationGate.release()
                 } catch {
-                    logger.warning("Live transcription append failed: \(error.localizedDescription)")
-                    break
+                    await liveSessionOperationGate.release()
+                    throw error
                 }
+            } catch {
+                logger.warning("Live transcription append failed: \(error.localizedDescription)")
+                break
             }
 
             try? await Task.sleep(for: Self.liveSessionPollInterval)
         }
+    }
+
+    private func takeLiveSessionHandle(
+        matching expectedHandle: ModelManagerService.LiveTranscriptionSessionHandle? = nil,
+        generation: UUID? = nil
+    ) -> ModelManagerService.LiveTranscriptionSessionHandle? {
+        sharedState.withLock { state in
+            if let generation, state.generation != generation {
+                return nil
+            }
+            guard let currentHandle = state.liveSessionHandle else {
+                return nil
+            }
+            if let expectedHandle,
+               ObjectIdentifier(currentHandle.session) != ObjectIdentifier(expectedHandle.session) {
+                return nil
+            }
+            state.liveSessionHandle = nil
+            return currentHandle
+        }
+    }
+
+    private func storeLiveSessionHandle(
+        _ handle: ModelManagerService.LiveTranscriptionSessionHandle,
+        generation: UUID
+    ) -> Bool {
+        sharedState.withLock { state in
+            guard state.generation == generation else {
+                return false
+            }
+            state.liveSessionHandle = handle
+            return true
+        }
+    }
+
+    private func cancelLiveSessionIfCurrent(
+        _ expectedHandle: ModelManagerService.LiveTranscriptionSessionHandle,
+        notifyStreamingStopped: Bool
+    ) async {
+        let generation = currentGeneration()
+        guard let handle = takeLiveSessionHandle(matching: expectedHandle, generation: generation) else {
+            return
+        }
+        await modelManager.cancelLiveTranscriptionSession(handle)
+        await MainActor.run { [weak self] in
+            if let generation {
+                guard self?.isCurrentGeneration(generation) == true else { return }
+            }
+            self?.clearStreamingState(notifyStreamingStopped: notifyStreamingStopped)
+        }
+    }
+
+    private func takeRecordingAutoUnloadActivity() -> ModelManagerService.AutoUnloadActivity? {
+        sharedState.withLock { state in
+            if !state.pendingRecordingAutoUnloadActivities.isEmpty {
+                return state.pendingRecordingAutoUnloadActivities.removeFirst()
+            }
+            let activity = state.recordingAutoUnloadActivity
+            state.recordingAutoUnloadActivity = nil
+            return activity
+        }
+    }
+
+    private func deferRecordingAutoUnloadActivity(generation: UUID?) {
+        sharedState.withLock { state in
+            if let generation, state.generation != generation {
+                return
+            }
+            guard let activity = state.recordingAutoUnloadActivity else { return }
+            state.recordingAutoUnloadActivity = nil
+            state.pendingRecordingAutoUnloadActivities.append(activity)
+        }
+    }
+
+    @MainActor
+    private func releaseCurrentRecordingAutoUnloadActivity() {
+        let activity = sharedState.withLock { state in
+            let activity = state.recordingAutoUnloadActivity
+            state.recordingAutoUnloadActivity = nil
+            return activity
+        }
+        modelManager.endAutoUnloadActivity(activity)
+    }
+
+    @MainActor
+    func releaseRecordingAutoUnloadActivity() {
+        let activity = takeRecordingAutoUnloadActivity()
+        modelManager.endAutoUnloadActivity(activity)
     }
 
     private func runFallbackLoop(
@@ -197,41 +413,58 @@ final class StreamingHandler: @unchecked Sendable {
         languageSelection: LanguageSelection,
         task: TranscriptionTask,
         cloudModelOverride: String?,
+        generation: UUID,
         stateCheck: @escaping @MainActor @Sendable () -> Bool
     ) async {
         try? await Task.sleep(for: Self.fallbackPollInterval)
 
         while !Task.isCancelled {
+            guard isCurrentGeneration(generation) else { break }
             guard await stateCheck() else { break }
             let buffer = recentBufferProvider(Self.fallbackPreviewWindowDuration)
             let bufferDuration = Double(buffer.count) / 16000.0
 
             if bufferDuration > 0.5 {
                 do {
-                    let result = try await modelManager.transcribe(
-                        audioSamples: buffer,
-                        languageSelection: languageSelection,
-                        task: task,
-                        engineOverrideId: engineOverrideId,
-                        cloudModelOverride: cloudModelOverride,
-                        prompt: streamPrompt,
-                        onProgress: { [weak self] text in
-                            guard let self, !Task.isCancelled else { return false }
-                            let confirmed = self.progressText.withLock { $0 }
-                            let stable = Self.stabilizeText(confirmed: confirmed, new: text)
-                            Task { @MainActor [weak self] in
-                                self?.onPartialTextUpdate?(stable)
-                            }
-                            return true
+                    await liveSessionOperationGate.acquire()
+                    let result: TranscriptionResult
+                    do {
+                        guard !Task.isCancelled, isCurrentGeneration(generation) else {
+                            await liveSessionOperationGate.release()
+                            break
                         }
-                    )
+                        result = try await modelManager.transcribe(
+                            audioSamples: buffer,
+                            languageSelection: languageSelection,
+                            task: task,
+                            engineOverrideId: engineOverrideId,
+                            cloudModelOverride: cloudModelOverride,
+                            prompt: streamPrompt,
+                            onProgress: { [weak self] text in
+                                guard let self, !Task.isCancelled else { return false }
+                                let confirmed = self.progressText.withLock { $0 }
+                                let stable = Self.stabilizeText(confirmed: confirmed, new: text)
+                                Task { @MainActor [weak self] in
+                                    guard self?.isCurrentGeneration(generation) == true else { return }
+                                    self?.onPartialTextUpdate?(stable)
+                                }
+                                return true
+                            }
+                        )
+                        await liveSessionOperationGate.release()
+                    } catch {
+                        await liveSessionOperationGate.release()
+                        throw error
+                    }
                     let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !text.isEmpty {
+                        guard isCurrentGeneration(generation) else { break }
                         let confirmed = confirmedStreamingText()
                         let stable = Self.stabilizeText(confirmed: confirmed, new: text)
                         progressText.withLock { $0 = stable }
                         sharedState.withLock { $0.confirmedStreamingText = stable }
                         await MainActor.run { [weak self] in
+                            guard self?.isCurrentGeneration(generation) == true else { return }
                             self?.onPartialTextUpdate?(stable)
                         }
                     }
@@ -244,20 +477,117 @@ final class StreamingHandler: @unchecked Sendable {
         }
     }
 
-    private func nextBufferDelta() -> (samples: [Float], nextOffset: Int) {
+    private func bufferDeltaFromCurrentCursor() -> (samples: [Float], nextOffset: Int) {
         let sampleCursor = sharedState.withLock { $0.sampleCursor }
-        let delta = bufferDeltaProvider(sampleCursor)
-        sharedState.withLock { $0.sampleCursor = delta.nextOffset }
-        return delta
+        return bufferDeltaProvider(sampleCursor)
     }
 
-    private func resetStreamingState() {
+    private func bufferDeltaFromCurrentCursor(finalSamples: [Float]) -> (samples: [Float], nextOffset: Int) {
+        let sampleCursor = sharedState.withLock { $0.sampleCursor }
+        let clampedOffset = max(0, min(sampleCursor, finalSamples.count))
+        return (Array(finalSamples.dropFirst(clampedOffset)), finalSamples.count)
+    }
+
+    private func setSampleCursor(_ sampleCursor: Int) {
+        sharedState.withLock { $0.sampleCursor = sampleCursor }
+    }
+
+    private func setSampleCursor(_ sampleCursor: Int, generation: UUID) {
+        sharedState.withLock { state in
+            guard state.generation == generation else { return }
+            state.sampleCursor = sampleCursor
+        }
+    }
+
+    private func resetStreamingState(generation: UUID? = nil) {
         sharedState.withLock { state in
             state.confirmedStreamingText = ""
             state.liveSessionHandle = nil
+            state.generation = generation
+            state.previewMode = generation == nil ? .idle : .starting
             state.sampleCursor = 0
         }
         progressText.withLock { $0 = "" }
+    }
+
+    private func resetStreamingState(generation: UUID?, previewMode: PreviewMode) {
+        sharedState.withLock { state in
+            state.confirmedStreamingText = ""
+            state.liveSessionHandle = nil
+            state.generation = generation
+            state.previewMode = previewMode
+            state.sampleCursor = 0
+        }
+        progressText.withLock { $0 = "" }
+    }
+
+    @MainActor
+    private func cancelStreamingGeneration(
+        _ generation: UUID?,
+        notifyStreamingStopped: Bool
+    ) -> ModelManagerService.LiveTranscriptionSessionHandle? {
+        let handle: ModelManagerService.LiveTranscriptionSessionHandle? = sharedState.withLock { state in
+            if let generation, state.generation != generation {
+                return nil
+            }
+            let handle = state.liveSessionHandle
+            state.confirmedStreamingText = ""
+            state.liveSessionHandle = nil
+            state.generation = nil
+            state.previewMode = .idle
+            state.sampleCursor = 0
+            return handle
+        }
+        progressText.withLock { $0 = "" }
+        if notifyStreamingStopped {
+            onStreamingStateChange?(false)
+        }
+        return handle
+    }
+
+    private func isCurrentGeneration(_ generation: UUID) -> Bool {
+        sharedState.withLock { $0.generation == generation }
+    }
+
+    private func currentGeneration() -> UUID? {
+        sharedState.withLock { $0.generation }
+    }
+
+    private func setPreviewMode(_ previewMode: PreviewMode, generation: UUID) {
+        sharedState.withLock { state in
+            guard state.generation == generation else { return }
+            state.previewMode = previewMode
+        }
+    }
+
+    private func shouldWaitForLiveSessionOperation(generation: UUID?) -> Bool {
+        sharedState.withLock { state in
+            if let generation, state.generation != generation {
+                return false
+            }
+            switch state.previewMode {
+            case .starting, .liveCandidate, .liveSession:
+                return true
+            case .idle, .disabled, .fallback:
+                return false
+            }
+        }
+    }
+
+    private func waitForCurrentOperationToFinish() async {
+        await liveSessionOperationGate.acquire()
+        await liveSessionOperationGate.release()
+    }
+
+    private func liveSessionHandle(
+        for generation: UUID
+    ) -> ModelManagerService.LiveTranscriptionSessionHandle? {
+        sharedState.withLock { state in
+            guard state.generation == generation else {
+                return nil
+            }
+            return state.liveSessionHandle
+        }
     }
 
     @MainActor

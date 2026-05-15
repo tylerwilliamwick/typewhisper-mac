@@ -229,6 +229,11 @@ final class AudioRecorderViewModel: ObservableObject {
         systemAudioWarningMessage = nil
         partialText = ""
         Task {
+            let startupAutoUnloadActivities = transcriptionEnabled
+                ? modelManager.beginAutoUnloadActivitiesForLoadedTranscriptionEngines()
+                : []
+            defer { modelManager.endAutoUnloadActivities(startupAutoUnloadActivities) }
+
             do {
                 let url = try await recorderService.startRecording(
                     micEnabled: micEnabled,
@@ -255,14 +260,16 @@ final class AudioRecorderViewModel: ObservableObject {
         let recordingDuration = duration
 
         Task {
-            let liveSessionResult = await streamingHandler.finish()
+            defer { streamingHandler.releaseRecordingAutoUnloadActivity() }
             let url = await recorderService.stopRecording()
+            let finalBuffer = recorderService.getCurrentBuffer()
+            let liveSessionResult = await streamingHandler.finish(finalSamples: finalBuffer)
 
             let finalTranscriptionRequest: FinalTranscriptionRequest?
             if transcriptionEnabled, let url {
                 finalTranscriptionRequest = FinalTranscriptionRequest(
                     outputURL: url,
-                    buffer: recorderService.getCurrentBuffer(),
+                    buffer: finalBuffer,
                     languageSelection: languageSelection,
                     task: selectedTask,
                     providerId: modelManager.selectedProviderId,

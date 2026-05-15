@@ -1,6 +1,6 @@
 import Foundation
 
-struct WidgetData: Codable {
+struct WidgetData: Codable, Sendable {
     var stats: WidgetStatsData
     var chartPoints: [WidgetChartPoint]
     var recentHistory: [WidgetHistoryItem]
@@ -8,6 +8,7 @@ struct WidgetData: Codable {
 
     static let groupIdentifier = Bundle.main.object(forInfoDictionaryKey: "AppGroupIdentifier") as? String ?? "2D8ALY3LCL.com.typewhisper.mac"
     static let fileName = "widgetData.json"
+    nonisolated(unsafe) static var sharedFileURLOverride: URL?
 
     static var empty: WidgetData {
         WidgetData(
@@ -19,7 +20,11 @@ struct WidgetData: Codable {
     }
 
     private static var sharedFileURL: URL? {
-        FileManager.default
+        if let sharedFileURLOverride {
+            return sharedFileURLOverride
+        }
+
+        return FileManager.default
             .containerURL(forSecurityApplicationGroupIdentifier: groupIdentifier)?
             .appendingPathComponent(fileName)
     }
@@ -42,7 +47,7 @@ struct WidgetData: Codable {
     }
 }
 
-struct WidgetStatsData: Codable {
+struct WidgetStatsData: Codable, Sendable {
     var wordsToday: Int
     var timeSavedToday: String
     var wordsThisWeek: Int
@@ -60,7 +65,7 @@ struct WidgetStatsData: Codable {
     }
 }
 
-struct WidgetHistoryItem: Codable, Identifiable {
+struct WidgetHistoryItem: Codable, Identifiable, Sendable {
     var id: UUID
     var timestamp: Date
     var preview: String
@@ -69,7 +74,7 @@ struct WidgetHistoryItem: Codable, Identifiable {
     var wordsCount: Int
 }
 
-struct WidgetChartPoint: Codable, Identifiable {
+struct WidgetChartPoint: Codable, Identifiable, Sendable {
     var id: String { dateLabel }
     var dateLabel: String
     var date: Date

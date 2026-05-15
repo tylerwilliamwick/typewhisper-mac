@@ -69,6 +69,42 @@ final class CLISupportTests: XCTestCase {
         )
     }
 
+    func testHeadlessServerLaunchConfigurationUsesDirectAppExecutable() {
+        let config = HeadlessServerLaunchConfiguration(
+            appPath: "/Applications/TypeWhisper Dev.app",
+            port: 9138,
+            requiresAuthentication: false
+        )
+
+        XCTAssertEqual(config.executablePath, "/Applications/TypeWhisper Dev.app/Contents/MacOS/TypeWhisper")
+        XCTAssertEqual(config.arguments, ["--headless-api", "--api-port", "9138", "--api-no-auth"])
+    }
+
+    func testHeadlessServerLaunchConfigurationCanRequireAuthentication() {
+        let config = HeadlessServerLaunchConfiguration(
+            appPath: "/Applications/TypeWhisper.app",
+            port: nil,
+            requiresAuthentication: true
+        )
+
+        XCTAssertEqual(config.arguments, ["--headless-api", "--api-require-auth"])
+    }
+
+    func testHeadlessServerLauncherRejectsMissingExecutable() {
+        let config = HeadlessServerLaunchConfiguration(
+            appPath: "/Applications/Definitely Missing TypeWhisper.app",
+            port: 9138,
+            requiresAuthentication: false
+        )
+
+        XCTAssertThrowsError(try HeadlessServerLauncher.launch(config)) { error in
+            XCTAssertEqual(
+                (error as? HeadlessServerLaunchError)?.errorDescription,
+                "TypeWhisper executable not found: /Applications/Definitely Missing TypeWhisper.app/Contents/MacOS/TypeWhisper"
+            )
+        }
+    }
+
     func testCLIClientTranscribeLocalFileUsesLocalFileEndpointWithoutUploadingBytes() async throws {
         let directory = try TestSupport.makeTemporaryDirectory()
         defer { TestSupport.remove(directory) }

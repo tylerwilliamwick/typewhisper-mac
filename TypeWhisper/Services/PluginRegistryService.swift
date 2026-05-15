@@ -359,6 +359,7 @@ final class PluginRegistryService: ObservableObject {
     private let userDefaults: UserDefaults
     private let infoDictionary: [String: Any]?
     private let fetchData: (URLRequest) async throws -> (Data, URLResponse)
+    private let downloadArchive: (URL, @escaping @Sendable (Double) -> Void) async throws -> (URL, URLResponse)
     private let cacheDirectory: URL
     private static let lastUpdateCheckKey = "pluginRegistryLastUpdateCheck"
 
@@ -409,6 +410,11 @@ final class PluginRegistryService: ObservableObject {
         infoDictionary: [String: Any]? = Bundle.main.infoDictionary,
         fetchData: @escaping (URLRequest) async throws -> (Data, URLResponse) = { request in
             try await URLSession.shared.data(for: request)
+        },
+        downloadArchive: @escaping (URL, @escaping @Sendable (Double) -> Void) async throws -> (URL, URLResponse) = { url, onProgress in
+            let delegate = DownloadProgressDelegate(onProgress: onProgress)
+            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            return try await session.download(from: url)
         }
     ) {
         self.registryBaseURL = registryBaseURL
@@ -417,6 +423,7 @@ final class PluginRegistryService: ObservableObject {
         self.userDefaults = userDefaults
         self.infoDictionary = infoDictionary
         self.fetchData = fetchData
+        self.downloadArchive = downloadArchive
 
         try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
     }
@@ -533,13 +540,11 @@ final class PluginRegistryService: ObservableObject {
         installStates[plugin.id] = .downloading(0)
 
         do {
-            let delegate = DownloadProgressDelegate { [weak self] progress in
+            let (tempURL, response) = try await downloadArchive(url) { [weak self] progress in
                 Task { @MainActor in
                     self?.installStates[plugin.id] = .downloading(progress)
                 }
             }
-            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
-            let (tempURL, response) = try await session.download(from: url)
             try Self.validateDownloadedArchiveResponse(response)
 
             installStates[plugin.id] = .extracting
@@ -594,14 +599,18 @@ final class PluginRegistryService: ObservableObject {
     func uninstallPlugin(_ pluginId: String, deleteData: Bool = false) {
         guard let bundleURL = PluginManager.shared.bundleURL(for: pluginId) else { return }
 
-        PluginManager.shared.unloadPlugin(pluginId)
+        guard PluginManager.shared.unloadPlugin(pluginId) else {
+            logger.warning("Skipping uninstall for active plugin: \(pluginId, privacy: .public)")
+            return
+        }
         PluginManager.shared.clearIncompatibleExternalBundle(pluginId)
 
         logger.info("Removing installed plugin bundle at \(bundleURL.path, privacy: .public)")
         try? FileManager.default.removeItem(at: bundleURL)
 
         if deleteData {
-            let dataDir = AppConstants.appSupportDirectory
+            let dataDir = PluginManager.shared.pluginsDirectory
+                .deletingLastPathComponent()
                 .appendingPathComponent("PluginData", isDirectory: true)
                 .appendingPathComponent(pluginId, isDirectory: true)
             try? FileManager.default.removeItem(at: dataDir)
@@ -683,9 +692,15 @@ final class PluginRegistryService: ObservableObject {
             .appendingPathComponent("\(destinationURL.lastPathComponent).backup-\(UUID().uuidString)")
         let hadExistingBundle = fm.fileExists(atPath: destinationURL.path)
 
-        do {
-            PluginManager.shared.unloadPlugin(manifest.id)
+        guard PluginManager.shared.unloadPlugin(manifest.id) else {
+            throw NSError(
+                domain: "PluginRegistry",
+                code: 6,
+                userInfo: [NSLocalizedDescriptionKey: "\(manifest.name) is currently in use"]
+            )
+        }
 
+        do {
             if hadExistingBundle {
                 logger.info("Moving existing plugin bundle to backup: \(destinationURL.path, privacy: .public) -> \(backupURL.path, privacy: .public)")
                 try fm.moveItem(at: destinationURL, to: backupURL)

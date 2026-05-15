@@ -45,6 +45,11 @@ else
 fi
 
 CLI_PATH="${TYPEWHISPER_CLI_PATH:-typewhisper}"
+LAUNCH_MODE="${TYPEWHISPER_LAUNCH_MODE:-headless}"
+API_PORT="${TYPEWHISPER_HEADLESS_API_PORT:-9138}"
+REQUEST_PERMISSIONS="${TYPEWHISPER_REQUEST_PERMISSIONS:-0}"
+DICTATION_INPUT_DEVICE="${TYPEWHISPER_DICTATION_INPUT_DEVICE:-}"
+DICTATION_OUTPUT_DEVICE="${TYPEWHISPER_DICTATION_OUTPUT_DEVICE:-}"
 ENGINE="${TYPEWHISPER_ENGINE:-parakeet}"
 MODEL="${TYPEWHISPER_MODEL:-parakeet-tdt-0.6b-v3}"
 WORKFLOW_PROVIDER="${TYPEWHISPER_WORKFLOW_PROVIDER:-Gemma 4 (MLX)}"
@@ -71,7 +76,6 @@ fi
 DISCOVERY_FILE="${SUPPORT_DIR}/api-discovery.json"
 PORT_FILE="${SUPPORT_DIR}/api-port"
 TMP_DIR="$(mktemp -d /tmp/typewhisper-real-dictation.XXXXXX)"
-TARGET_FILE="${TMP_DIR}/textedit-target.txt"
 PREF_BACKUP="${TMP_DIR}/prefs.plist"
 DISCOVERY_BACKUP="${TMP_DIR}/api-discovery.json"
 PORT_BACKUP="${TMP_DIR}/api-port"
@@ -81,6 +85,7 @@ WARMUP_JSON="${TMP_DIR}/warmup.json"
 START_JSON="${TMP_DIR}/start.json"
 STOP_JSON="${TMP_DIR}/stop.json"
 SESSION_JSON="${TMP_DIR}/session.json"
+TEXTEDIT_RAW="${TMP_DIR}/textedit.txt"
 TEXTEDIT_JSON="${TMP_DIR}/textedit.json"
 LOG_OUTPUT="${TMP_DIR}/typewhisper.log"
 PREF_EXPORTED=0
@@ -89,12 +94,45 @@ DISCOVERY_FILE_EXISTED=0
 PORT_FILE_EXISTED=0
 TEXTEDIT_OPENED=0
 APP_WAS_RUNNING=0
+AUDIO_INPUT_CHANGED=0
+AUDIO_OUTPUT_CHANGED=0
+ORIGINAL_INPUT_DEVICE=""
+ORIGINAL_OUTPUT_DEVICE=""
 RELAUNCH_AFTER_SMOKE="${TYPEWHISPER_RELAUNCH_AFTER_SMOKE:-1}"
 USER_TCC_DB="${HOME}/Library/Application Support/com.apple.TCC/TCC.db"
 SYSTEM_TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
 
 require_command() {
   command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+}
+
+switch_audio_devices() {
+  if [[ -n "${DICTATION_INPUT_DEVICE}" || -n "${DICTATION_OUTPUT_DEVICE}" ]]; then
+    require_command SwitchAudioSource
+  fi
+
+  if [[ -n "${DICTATION_INPUT_DEVICE}" ]]; then
+    ORIGINAL_INPUT_DEVICE="$(SwitchAudioSource -c -t input)"
+    SwitchAudioSource -s "${DICTATION_INPUT_DEVICE}" -t input >/dev/null \
+      || die "Failed to switch input device to: ${DICTATION_INPUT_DEVICE}"
+    AUDIO_INPUT_CHANGED=1
+  fi
+
+  if [[ -n "${DICTATION_OUTPUT_DEVICE}" ]]; then
+    ORIGINAL_OUTPUT_DEVICE="$(SwitchAudioSource -c -t output)"
+    SwitchAudioSource -s "${DICTATION_OUTPUT_DEVICE}" -t output >/dev/null \
+      || die "Failed to switch output device to: ${DICTATION_OUTPUT_DEVICE}"
+    AUDIO_OUTPUT_CHANGED=1
+  fi
+}
+
+restore_audio_devices() {
+  if [[ "${AUDIO_INPUT_CHANGED}" == "1" && -n "${ORIGINAL_INPUT_DEVICE}" ]]; then
+    SwitchAudioSource -s "${ORIGINAL_INPUT_DEVICE}" -t input >/dev/null 2>&1 || true
+  fi
+  if [[ "${AUDIO_OUTPUT_CHANGED}" == "1" && -n "${ORIGINAL_OUTPUT_DEVICE}" ]]; then
+    SwitchAudioSource -s "${ORIGINAL_OUTPUT_DEVICE}" -t output >/dev/null 2>&1 || true
+  fi
 }
 
 find_typewhisper_pid() {
@@ -143,7 +181,7 @@ tcc_auth_value() {
 request_permission_flag() {
   local flag="$1"
 
-  open -W -n "${APP_PATH}" --args "${flag}" >/dev/null 2>&1 || true
+  "${APP_EXECUTABLE}" "${flag}" >/dev/null 2>&1 || true
 }
 
 require_tcc_permission() {
@@ -154,29 +192,53 @@ require_tcc_permission() {
   local auth_value
 
   auth_value="$(tcc_auth_value "${db}" "${service}" "${BUNDLE_ID}")"
-  if [[ "${auth_value}" != "2" ]]; then
+  if [[ "${auth_value}" != "2" && "${REQUEST_PERMISSIONS}" =~ ^(1|true|yes)$ ]]; then
     request_permission_flag "${request_flag}"
     auth_value="$(tcc_auth_value "${db}" "${service}" "${BUNDLE_ID}")"
   fi
 
-  [[ "${auth_value}" == "2" ]] || die "${label} permission is not granted for ${BUNDLE_ID}."
+  [[ "${auth_value}" == "2" ]] || die "${label} permission is not granted for ${BUNDLE_ID}. Grant it once in System Settings, or rerun with TYPEWHISPER_REQUEST_PERMISSIONS=1 to let this script ask."
+}
+
+normalize_for_compare() {
+  tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+activate_textedit() {
+  osascript <<'APPLESCRIPT' >/dev/null
+tell application "TextEdit"
+  activate
+end tell
+tell application "System Events"
+  if exists process "TextEdit" then set frontmost of process "TextEdit" to true
+end tell
+APPLESCRIPT
+}
+
+frontmost_bundle_id() {
+  osascript -e 'id of application (path to frontmost application as text)' 2>/dev/null || true
+}
+
+require_textedit_frontmost() {
+  local frontmost
+
+  for _ in {1..10}; do
+    activate_textedit
+    sleep 0.2
+    frontmost="$(frontmost_bundle_id)"
+    [[ "${frontmost}" == "com.apple.TextEdit" ]] && return 0
+  done
+
+  die "TextEdit did not become frontmost; current frontmost bundle id: ${frontmost:-unknown}"
 }
 
 cleanup() {
   local status=$?
 
   if [[ "${TEXTEDIT_OPENED}" == "1" ]]; then
-    TARGET_FILE="${TARGET_FILE}" osascript <<'APPLESCRIPT' >/dev/null 2>&1 || true
-set targetFile to POSIX file (system attribute "TARGET_FILE")
+    osascript <<'APPLESCRIPT' >/dev/null 2>&1 || true
 tell application "TextEdit"
-  repeat with candidate in documents
-    try
-      if path of candidate is targetFile then
-        close candidate saving no
-        exit repeat
-      end if
-    end try
-  end repeat
+  if (count of documents) > 0 then close front document saving no
 end tell
 APPLESCRIPT
   fi
@@ -206,6 +268,8 @@ APPLESCRIPT
     rm -f "${PORT_FILE}" >/dev/null 2>&1 || true
   fi
 
+  restore_audio_devices
+
   if [[ "${APP_WAS_RUNNING}" == "1" && "${RELAUNCH_AFTER_SMOKE}" =~ ^(1|true|yes)$ ]]; then
     open -gj "${APP_PATH}" >/dev/null 2>&1 || true
   fi
@@ -228,11 +292,17 @@ require_command rg
 
 [[ -d "${APP_PATH}" ]] || die "App not found: ${APP_PATH}"
 [[ -n "${BUNDLE_ID}" ]] || die "Could not resolve app bundle identifier for ${APP_PATH}."
+[[ "${LAUNCH_MODE}" =~ ^(headless|gui)$ ]] || die "TYPEWHISPER_LAUNCH_MODE must be 'headless' or 'gui'."
+[[ "${API_PORT}" =~ ^[0-9]+$ ]] || die "TYPEWHISPER_HEADLESS_API_PORT must be numeric."
+[[ "${REQUEST_PERMISSIONS}" =~ ^(0|1|false|true|no|yes)$ ]] || die "TYPEWHISPER_REQUEST_PERMISSIONS must be 0 or 1."
+APP_EXECUTABLE="${APP_PATH}/Contents/MacOS/TypeWhisper"
+[[ -x "${APP_EXECUTABLE}" ]] || die "App executable not found: ${APP_EXECUTABLE}"
 if [[ "${CLI_PATH}" == */* ]]; then
   [[ -x "${CLI_PATH}" ]] || die "CLI not executable: ${CLI_PATH}"
 else
   require_command "${CLI_PATH}"
 fi
+switch_audio_devices
 
 mkdir -p "${SUPPORT_DIR}"
 if [[ -n "$(find_typewhisper_pid)" ]]; then
@@ -262,6 +332,7 @@ defaults write "${PREF_DOMAIN}" apiServerRequiresAuthentication -bool true
 defaults write "${PREF_DOMAIN}" setupWizardCompleted -bool true
 defaults write "${PREF_DOMAIN}" selectedEngine -string "${ENGINE}"
 defaults write "${PREF_DOMAIN}" selectedModelId -string "${MODEL}"
+defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.parakeet.enabled" -bool true
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.parakeet.selectedModel" -string "${MODEL}"
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.parakeet.loadedModel" -string "${MODEL}"
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.parakeet.selectedVersion" -string v3
@@ -269,13 +340,18 @@ defaults write "${PREF_DOMAIN}" llmProviderType -string "${WORKFLOW_PROVIDER}"
 defaults write "${PREF_DOMAIN}" llmCloudModel -string "${WORKFLOW_MODEL}"
 defaults write "${PREF_DOMAIN}" workflowDefaultLLMProviderId -string "${WORKFLOW_PROVIDER}"
 defaults write "${PREF_DOMAIN}" workflowDefaultLLMCloudModel -string "${WORKFLOW_MODEL}"
+defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.gemma4.enabled" -bool true
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.gemma4.selectedLLMModel" -string "${WORKFLOW_MODEL}"
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.gemma4.loadedModel" -string "${WORKFLOW_MODEL}"
 
 require_tcc_permission "Microphone" "${USER_TCC_DB}" "kTCCServiceMicrophone" "--request-microphone-permission"
 require_tcc_permission "Accessibility" "${SYSTEM_TCC_DB}" "kTCCServiceAccessibility" "--request-accessibility-permission"
 
-open -gj "${APP_PATH}"
+if [[ "${LAUNCH_MODE}" == "headless" ]]; then
+  "${APP_EXECUTABLE}" --headless-api --api-port "${API_PORT}" --api-no-auth >/dev/null 2>&1 &
+else
+  open -n -gj "${APP_PATH}"
+fi
 for _ in {1..20}; do
   PID="$(find_typewhisper_pid)"
   if [[ -n "${PID}" ]]; then
@@ -283,6 +359,7 @@ for _ in {1..20}; do
   fi
   sleep 1
 done
+[[ -n "${PID}" ]] || die "TypeWhisper process did not start for ${APP_PATH}."
 
 for _ in {1..60}; do
   if [[ -f "${DISCOVERY_FILE}" ]] && jq -e '.port' "${DISCOVERY_FILE}" >/dev/null 2>&1; then
@@ -325,26 +402,26 @@ esac
   --await-download > "${WARMUP_JSON}"
 jq -e '.text | strings | length > 0' "${WARMUP_JSON}" >/dev/null
 
-printf '' > "${TARGET_FILE}"
-TARGET_FILE="${TARGET_FILE}" osascript <<'APPLESCRIPT'
-set targetFile to POSIX file (system attribute "TARGET_FILE")
+osascript <<'APPLESCRIPT' >/dev/null
 tell application "TextEdit"
   activate
-  open targetFile
+  make new document with properties {text:""}
 end tell
 APPLESCRIPT
 TEXTEDIT_OPENED=1
-sleep 1
+require_textedit_frontmost
 
-curl_json POST "http://127.0.0.1:${PORT}/v1/dictation/start" "${START_JSON}"
+curl_json POST "http://127.0.0.1:${PORT}/v1/dictation/start?skip_workflows=1" "${START_JSON}"
 SESSION_ID="$(jq -r '.id // empty' "${START_JSON}")"
 [[ -n "${SESSION_ID}" ]] || die "Dictation start did not return a session id."
 
 say "${PHRASE}"
+require_textedit_frontmost
 sleep "${TYPEWHISPER_DICTATION_SETTLE_SECONDS:-1}"
 curl_json POST "http://127.0.0.1:${PORT}/v1/dictation/stop" "${STOP_JSON}"
 
 for _ in {1..60}; do
+  activate_textedit
   curl -fsS "${CURL_AUTH_ARGS[@]}" "http://127.0.0.1:${PORT}/v1/dictation/transcription?id=${SESSION_ID}" > "${SESSION_JSON}" || true
   status="$(jq -r '.status // empty' "${SESSION_JSON}" 2>/dev/null || true)"
   case "${status}" in
@@ -355,28 +432,24 @@ done
 
 jq -e '.status == "completed"' "${SESSION_JSON}" >/dev/null || die "Dictation did not complete: $(cat "${SESSION_JSON}")"
 jq -e '.transcription.text | strings | length > 0' "${SESSION_JSON}" >/dev/null
+sleep "${TYPEWHISPER_TEXT_INSERTION_SETTLE_SECONDS:-1}"
 
-TARGET_FILE="${TARGET_FILE}" osascript <<'APPLESCRIPT' > "${TEXTEDIT_JSON}"
-set targetFile to POSIX file (system attribute "TARGET_FILE")
-set foundText to ""
+osascript <<'APPLESCRIPT' > "${TEXTEDIT_RAW}"
 tell application "TextEdit"
-  repeat with candidate in documents
-    try
-      if path of candidate is targetFile then
-        set foundText to text of candidate
-        exit repeat
-      end if
-    end try
-  end repeat
+  if (count of documents) is 0 then return ""
+  return text of front document
 end tell
-do shell script "/usr/bin/python3 -c " & quoted form of "import json,sys; print(json.dumps({'text': sys.stdin.read()}))" with input foundText
 APPLESCRIPT
+jq -Rs '{ text: . }' < "${TEXTEDIT_RAW}" > "${TEXTEDIT_JSON}"
 
 expected_lower="$(printf '%s' "${EXPECTED}" | tr '[:upper:]' '[:lower:]')"
 transcript_lower="$(jq -r '.transcription.text' "${SESSION_JSON}" | tr '[:upper:]' '[:lower:]')"
 textedit_lower="$(jq -r '.text' "${TEXTEDIT_JSON}" | tr '[:upper:]' '[:lower:]')"
+transcript_normalized="$(jq -r '.transcription.text' "${SESSION_JSON}" | normalize_for_compare)"
+textedit_normalized="$(jq -r '.text' "${TEXTEDIT_JSON}" | normalize_for_compare)"
 [[ "${transcript_lower}" == *"${expected_lower}"* ]] || die "Transcript did not contain expected text '${EXPECTED}': ${transcript_lower}"
 [[ "${textedit_lower}" == *"${expected_lower}"* ]] || die "TextEdit did not contain expected text '${EXPECTED}': ${textedit_lower}"
+[[ "${textedit_normalized}" == "${transcript_normalized}" ]] || die "TextEdit text did not match transcript. transcript=${transcript_normalized} textedit=${textedit_normalized}"
 
 log show --last "${LOG_LOOKBACK}" --predicate 'process == "TypeWhisper"' --style compact > "${LOG_OUTPUT}" 2>/dev/null || true
 if rg -i 'crash|uncaught exception|fatal error|EXC_BAD|EXC_CRASH|segmentation fault' "${LOG_OUTPUT}" >/dev/null; then

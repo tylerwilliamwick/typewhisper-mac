@@ -50,6 +50,7 @@ enum AppConstants {
     }
 
     nonisolated(unsafe) static var testAppSupportDirectoryOverride: URL?
+    static let appSupportDirectoryEnvironmentKey = "TYPEWHISPER_APP_SUPPORT_DIR"
 
     static let appSupportDirectoryName: String = {
         #if DEBUG
@@ -72,6 +73,11 @@ enum AppConstants {
     static var appSupportDirectory: URL {
         if let override = testAppSupportDirectoryOverride {
             return override
+        }
+        if let override = ProcessInfo.processInfo.environment[appSupportDirectoryEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !override.isEmpty {
+            return URL(fileURLWithPath: override, isDirectory: true)
         }
         return defaultAppSupportDirectory
     }

@@ -51,9 +51,11 @@ WORKFLOW_PROVIDER="${TYPEWHISPER_WORKFLOW_PROVIDER:-Gemma 4 (MLX)}"
 WORKFLOW_MODEL="${TYPEWHISPER_WORKFLOW_MODEL:-gemma-4-e2b-it-4bit}"
 SMOKE_ITERATIONS="${TYPEWHISPER_SMOKE_ITERATIONS:-1}"
 MAX_RSS_DELTA_KB="${TYPEWHISPER_MAX_RSS_DELTA_KB:-}"
-LOG_LOOKBACK="${TYPEWHISPER_LOG_LOOKBACK:-10m}"
+LOG_START_DATE="$(date '+%Y-%m-%d %H:%M:%S')"
 HEADLESS_API_MODE="${TYPEWHISPER_HEADLESS_API:-0}"
 HEADLESS_API_PORT="${TYPEWHISPER_HEADLESS_API_PORT:-8978}"
+HEADLESS_LAUNCHER="${TYPEWHISPER_HEADLESS_LAUNCHER:-app}"
+AWAIT_DOWNLOAD="${TYPEWHISPER_AWAIT_DOWNLOAD:-1}"
 BUNDLE_ID="$(bundle_identifier)"
 if [[ -n "${TYPEWHISPER_PREF_DOMAIN:-}" ]]; then
   PREF_DOMAIN="${TYPEWHISPER_PREF_DOMAIN}"
@@ -123,11 +125,15 @@ quit_typewhisper() {
 cleanup() {
   local status=$?
 
+  if [[ -n "${CLI_SERVE_PID:-}" ]]; then
+    kill "${CLI_SERVE_PID}" >/dev/null 2>&1 || true
+  fi
+
   if [[ -n "${PID:-}" ]]; then
     ps -o pid,rss,command -p "${PID}" > "${RSS_OUTPUT}" 2>/dev/null || true
   fi
 
-  log show --last "${LOG_LOOKBACK}" --predicate 'process == "TypeWhisper"' --style compact > "${LOG_OUTPUT}" 2>/dev/null || true
+  log show --start "${LOG_START_DATE}" --predicate 'process == "TypeWhisper"' --style compact > "${LOG_OUTPUT}" 2>/dev/null || true
   quit_typewhisper
 
   if [[ "${PREF_EXPORTED}" == "1" ]]; then
@@ -165,6 +171,15 @@ case "${HEADLESS_API_MODE}" in
   1 | true | yes) ;;
   0 | false | no) ;;
   *) die "TYPEWHISPER_HEADLESS_API must be 1/true/yes or 0/false/no." ;;
+esac
+case "${AWAIT_DOWNLOAD}" in
+  1 | true | yes) ;;
+  0 | false | no) ;;
+  *) die "TYPEWHISPER_AWAIT_DOWNLOAD must be 1/true/yes or 0/false/no." ;;
+esac
+case "${HEADLESS_LAUNCHER}" in
+  app | cli) ;;
+  *) die "TYPEWHISPER_HEADLESS_LAUNCHER must be 'app' or 'cli'." ;;
 esac
 
 if [[ "${HEADLESS_API_MODE}" =~ ^(1|true|yes)$ ]]; then
@@ -227,6 +242,7 @@ else
 fi
 defaults write "${PREF_DOMAIN}" selectedEngine -string "${ENGINE}"
 defaults write "${PREF_DOMAIN}" selectedModelId -string "${MODEL}"
+defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.parakeet.enabled" -bool true
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.parakeet.selectedModel" -string "${MODEL}"
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.parakeet.loadedModel" -string "${MODEL}"
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.parakeet.selectedVersion" -string v3
@@ -234,14 +250,26 @@ defaults write "${PREF_DOMAIN}" llmProviderType -string "${WORKFLOW_PROVIDER}"
 defaults write "${PREF_DOMAIN}" llmCloudModel -string "${WORKFLOW_MODEL}"
 defaults write "${PREF_DOMAIN}" workflowDefaultLLMProviderId -string "${WORKFLOW_PROVIDER}"
 defaults write "${PREF_DOMAIN}" workflowDefaultLLMCloudModel -string "${WORKFLOW_MODEL}"
+defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.gemma4.enabled" -bool true
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.gemma4.selectedLLMModel" -string "${WORKFLOW_MODEL}"
 defaults write "${PREF_DOMAIN}" "plugin.com.typewhisper.gemma4.loadedModel" -string "${WORKFLOW_MODEL}"
 
 if [[ "${HEADLESS_API_MODE}" =~ ^(1|true|yes)$ ]]; then
-  "${APP_PATH}/Contents/MacOS/TypeWhisper" \
-    --headless-api \
-    --api-port "${HEADLESS_API_PORT}" \
-    --api-no-auth > "${TMP_DIR}/headless.stdout" 2> "${TMP_DIR}/headless.stderr" &
+  if [[ "${HEADLESS_LAUNCHER}" == "cli" ]]; then
+    CLI_SERVE_DISCOVERY_ARGS=()
+    [[ "${FLAVOR}" == "dev" ]] && CLI_SERVE_DISCOVERY_ARGS=(--dev)
+    "${CLI_PATH}" "${CLI_SERVE_DISCOVERY_ARGS[@]}" \
+      --app-path "${APP_PATH}" \
+      --port "${HEADLESS_API_PORT}" \
+      --no-auth \
+      serve > "${TMP_DIR}/headless.stdout" 2> "${TMP_DIR}/headless.stderr" &
+    CLI_SERVE_PID=$!
+  else
+    "${APP_PATH}/Contents/MacOS/TypeWhisper" \
+      --headless-api \
+      --api-port "${HEADLESS_API_PORT}" \
+      --api-no-auth > "${TMP_DIR}/headless.stdout" 2> "${TMP_DIR}/headless.stderr" &
+  fi
 else
   open -gj "${APP_PATH}"
 fi
@@ -292,6 +320,21 @@ for _ in {1..30}; do
 done
 [[ "${STATUS_READY}" == "1" ]] || die "API status did not become ready on 127.0.0.1:${PORT}"
 
+if [[ ! "${AWAIT_DOWNLOAD}" =~ ^(1|true|yes)$ ]]; then
+  MODEL_READY=0
+  for _ in {1..300}; do
+    curl -fsS "${CURL_AUTH_ARGS[@]}" "http://127.0.0.1:${PORT}/v1/status" > "${TMP_DIR}/status.json" 2>/dev/null || true
+    if jq -e --arg engine "${ENGINE}" --arg model "${MODEL}" \
+      '.status == "ready" and .engine == $engine and .model == $model' \
+      "${TMP_DIR}/status.json" >/dev/null 2>&1; then
+      MODEL_READY=1
+      break
+    fi
+    sleep 1
+  done
+  [[ "${MODEL_READY}" == "1" ]] || die "Cached model did not restore without download: $(cat "${TMP_DIR}/status.json" 2>/dev/null || true)"
+fi
+
 say -o "${AUDIO_AIFF}" "TypeWhisper smoke test."
 ffmpeg -y -hide_banner -loglevel error -i "${AUDIO_AIFF}" -ar 16000 -ac 1 "${AUDIO_WAV}"
 
@@ -302,6 +345,10 @@ case "${TYPEWHISPER_CLI_DEV_MODE:-}" in
   "") [[ "${FLAVOR}" == "dev" ]] && CLI_DISCOVERY_ARGS=(--dev) ;;
   *) die "TYPEWHISPER_CLI_DEV_MODE must be 1/true/yes or 0/false/no." ;;
 esac
+DOWNLOAD_ARGS=()
+if [[ "${AWAIT_DOWNLOAD}" =~ ^(1|true|yes)$ ]]; then
+  DOWNLOAD_ARGS=(--await-download)
+fi
 
 for iteration in $(seq 1 "${SMOKE_ITERATIONS}"); do
   iteration_output="${TMP_DIR}/output-${iteration}.json"
@@ -309,7 +356,7 @@ for iteration in $(seq 1 "${SMOKE_ITERATIONS}"); do
     --workflow "${WORKFLOW_NAME}" \
     --engine "${ENGINE}" \
     --model "${MODEL}" \
-    --await-download \
+    "${DOWNLOAD_ARGS[@]}" \
     --workflow-provider "${WORKFLOW_PROVIDER}" \
     --workflow-model "${WORKFLOW_MODEL}" > "${iteration_output}"
 
@@ -340,7 +387,7 @@ if [[ -n "${PID}" ]]; then
   ps -o pid,rss,command -p "${PID}" | tee "${RSS_OUTPUT}"
 fi
 
-log show --last "${LOG_LOOKBACK}" --predicate 'process == "TypeWhisper"' --style compact > "${LOG_OUTPUT}" 2>/dev/null || true
+log show --start "${LOG_START_DATE}" --predicate 'process == "TypeWhisper"' --style compact > "${LOG_OUTPUT}" 2>/dev/null || true
 if rg -i 'crash|uncaught exception|fatal error|EXC_BAD|EXC_CRASH|segmentation fault' "${LOG_OUTPUT}" >/dev/null; then
   die "Crash-like log entry found in ${LOG_OUTPUT}."
 fi
@@ -349,23 +396,27 @@ jq -n \
   --arg app_path "${APP_PATH}" \
   --arg cli_path "${CLI_PATH}" \
   --arg headless_api "${HEADLESS_API_MODE}" \
+  --arg headless_launcher "${HEADLESS_LAUNCHER}" \
   --arg workflow "${WORKFLOW_NAME}" \
   --arg engine "${ENGINE}" \
   --arg model "${MODEL}" \
   --arg workflow_provider "${WORKFLOW_PROVIDER}" \
   --arg workflow_model "${WORKFLOW_MODEL}" \
   --arg iterations "${SMOKE_ITERATIONS}" \
+  --arg await_download "${AWAIT_DOWNLOAD}" \
   --arg rss_start_kb "${RSS_START_KB}" \
   --arg rss_end_kb "${RSS_END_KB}" \
   '{
     app_path: $app_path,
     cli_path: $cli_path,
     headless_api: ($headless_api | test("^(1|true|yes)$")),
+    headless_launcher: $headless_launcher,
     workflow: $workflow,
     engine: $engine,
     model: $model,
     workflow_provider: $workflow_provider,
     workflow_model: $workflow_model,
+    await_download: ($await_download | test("^(1|true|yes)$")),
     iterations: ($iterations | tonumber),
     rss_start_kb: (if $rss_start_kb == "" then null else ($rss_start_kb | tonumber) end),
     rss_end_kb: (if $rss_end_kb == "" then null else ($rss_end_kb | tonumber) end)

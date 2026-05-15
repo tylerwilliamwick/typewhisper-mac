@@ -5,10 +5,15 @@ import WidgetKit
 @MainActor
 final class WidgetDataService {
     private let historyService: HistoryService
+    private let writeQueue = DispatchQueue(label: "com.typewhisper.widget-data", qos: .utility)
+    private let reloadTimelines: @Sendable () -> Void
     private var cancellable: AnyCancellable?
 
-    init(historyService: HistoryService) {
+    init(historyService: HistoryService, reloadTimelines: @escaping @Sendable () -> Void = {
+        WidgetCenter.shared.reloadAllTimelines()
+    }) {
         self.historyService = historyService
+        self.reloadTimelines = reloadTimelines
 
         cancellable = historyService.$records
             .debounce(for: .milliseconds(500), scheduler: DispatchQueue.main)
@@ -19,8 +24,13 @@ final class WidgetDataService {
 
     private func updateWidgetData(records: [TranscriptionRecord]) {
         let data = buildWidgetData(records: records)
-        data.save()
-        WidgetCenter.shared.reloadAllTimelines()
+        let reloadTimelines = reloadTimelines
+        writeQueue.async {
+            data.save()
+            DispatchQueue.main.async {
+                reloadTimelines()
+            }
+        }
     }
 
     func buildWidgetData(records: [TranscriptionRecord]) -> WidgetData {

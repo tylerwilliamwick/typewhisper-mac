@@ -235,6 +235,14 @@ class PromptProcessingService: ObservableObject {
         guard let plugin = PluginManager.shared.llmProvider(for: effectiveId) else {
             throw LLMError.noProviderConfigured
         }
+        let autoUnloadActivity = modelManagerService?.beginAutoUnloadActivity(
+            for: plugin,
+            scheduleOnEnd: Self.requiresProcessActivityBudget(for: plugin)
+        )
+        defer {
+            modelManagerService?.endAutoUnloadActivity(autoUnloadActivity)
+        }
+
         await restoreLocalProviderIfNeeded(plugin)
         guard plugin.isAvailable else {
             if let setupStatus = plugin as? any LLMProviderSetupStatusProviding,
@@ -259,12 +267,6 @@ class PromptProcessingService: ObservableObject {
             )
         } else {
             nil
-        }
-        let shouldAutoUnloadAfterProcessing = Self.requiresProcessActivityBudget(for: plugin)
-        defer {
-            if shouldAutoUnloadAfterProcessing {
-                modelManagerService?.scheduleAutoUnloadIfNeeded(for: plugin)
-            }
         }
 
         logger.info("Processing prompt with plugin \(effectiveId)")
@@ -322,7 +324,12 @@ class PromptProcessingService: ObservableObject {
 
         nsPlugin.perform(selector)
         for _ in 0..<300 {
-            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(100))
+            } catch {
+                return
+            }
             if plugin.isAvailable { return }
 
             if let activityReporter = plugin as? any PluginSettingsActivityReporting {

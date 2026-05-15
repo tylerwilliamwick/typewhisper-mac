@@ -8,6 +8,8 @@ var jsonOutput = false
 var devMode = false
 var command: String?
 var positionalArgs = [String]()
+var appPathOverride: String?
+var serveRequiresAuthentication = true
 
 // Transcribe options
 var languageOptions = CLITranscribeLanguageOptions()
@@ -45,6 +47,16 @@ while let arg = argIterator.next() {
         jsonOutput = true
     case "--dev":
         devMode = true
+    case "--app-path":
+        guard let next = argIterator.next(), !next.isEmpty else {
+            printError("Error: --app-path requires a value.")
+            exit(1)
+        }
+        appPathOverride = next
+    case "--auth":
+        serveRequiresAuthentication = true
+    case "--no-auth":
+        serveRequiresAuthentication = false
     case "--language":
         guard let next = argIterator.next() else {
             printError("Error: --language requires a value.")
@@ -136,6 +148,22 @@ let client = CLIClient(port: port, apiToken: apiToken)
 
 do {
     switch command {
+    case "serve":
+        guard positionalArgs.isEmpty else {
+            printError("Error: serve does not accept positional arguments.")
+            exit(1)
+        }
+        let configuration = HeadlessServerLaunchConfiguration(
+            appPath: appPathOverride ?? HeadlessServerLaunchConfiguration.defaultAppPath(dev: devMode),
+            port: portOverride,
+            requiresAuthentication: serveRequiresAuthentication
+        )
+        let process = try HeadlessServerLauncher.launch(configuration)
+        let displayPort = portOverride.map(String.init) ?? "auto"
+        printOutput("headless-api=running pid=\(process.processIdentifier) app=\(configuration.appPath) port=\(displayPort)")
+        process.waitUntilExit()
+        exit(process.terminationStatus)
+
     case "status":
         let data = try await client.status()
         print(OutputFormatter.formatStatus(data, json: jsonOutput))
@@ -183,11 +211,16 @@ func printError(_ message: String) {
     FileHandle.standardError.write(Data((message + "\n").utf8))
 }
 
+func printOutput(_ message: String) {
+    FileHandle.standardOutput.write(Data((message + "\n").utf8))
+}
+
 func printUsage() {
     let usage = """
         Usage: typewhisper <command> [options]
 
         Commands:
+          serve                Start TypeWhisper's direct headless API server
           transcribe <file>    Transcribe an audio file (or - for stdin)
           status               Show server status
           models               List available models
@@ -196,6 +229,9 @@ func printUsage() {
           --port <N>           Server port (default: auto-detect)
           --api-token <TOKEN>   API bearer token (default: auto-detect)
           --dev                Connect to TypeWhisper Dev instance
+          --app-path <PATH>     TypeWhisper.app path for serve
+          --auth               Require API auth for serve (default)
+          --no-auth            Disable API auth for serve
           --json               Output as JSON
           --help, -h           Show help
           --version            Show version
@@ -213,6 +249,7 @@ func printUsage() {
           --await-download     Wait for an engine to restore/download its model instead of failing with 409
 
         Examples:
+          typewhisper --dev --port 9138 --no-auth serve
           typewhisper status
           typewhisper transcribe recording.wav
           typewhisper transcribe recording.wav --language de --json

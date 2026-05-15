@@ -486,6 +486,11 @@ final class APIHandlers: @unchecked Sendable {
                     model: modelId
                 ))
             }
+        } catch TranscriptionEngineError.modelNotLoaded {
+            return .error(
+                status: 409,
+                message: "Engine is not configured (missing API key or downloaded weights)."
+            )
         } catch {
             return .error(status: 500, message: "Transcription failed: \(error.localizedDescription)")
         }
@@ -511,9 +516,9 @@ final class APIHandlers: @unchecked Sendable {
     /// - model only -> infer engine by scanning the model catalog across all engines
     /// - both set   -> use as-is
     ///
-    /// Also enforces configuration: an unconfigured engine returns 409 by default (to
-    /// distinguish "typo" from "needs setup") unless the caller passed `?await_download=1`,
-    /// in which case the usual `triggerRestoreModel` retry path is allowed to run.
+    /// Configuration is intentionally not rejected here: local engines may be unloaded
+    /// while still restorable from an on-disk cache. The transcription call owns restore
+    /// attempts and maps a final not-loaded state to a 409 response.
     @MainActor
     private func resolveEngineModelOverride(
         engine: String?,
@@ -561,16 +566,6 @@ final class APIHandlers: @unchecked Sendable {
                     message: "Model '\(model)' is not offered by engine '\(engineId)'"
                 ))
             }
-        }
-
-        if let engineId = resolvedEngineId,
-           let plugin = engines.first(where: { $0.providerId == engineId }),
-           !plugin.isConfigured,
-           !awaitDownload {
-            return .reject(.error(
-                status: 409,
-                message: "Engine '\(engineId)' is not configured (missing API key or downloaded weights). Pass ?await_download=1 to wait for restore."
-            ))
         }
 
         return .use(ResolvedOverride(engineId: resolvedEngineId, modelId: model))
@@ -1219,7 +1214,9 @@ final class APIHandlers: @unchecked Sendable {
                 return .error(status: 409, message: "Already recording")
             }
 
-            let id = dictationViewModel.apiStartRecording()
+            let skipWorkflowMatching = request.queryParams["skip_workflows"] == "1"
+                || request.queryParams["skip_workflow_matching"] == "1"
+            let id = dictationViewModel.apiStartRecording(skipWorkflowMatching: skipWorkflowMatching)
             if let session = dictationViewModel.apiDictationSession(id: id), session.status == .failed {
                 return .error(status: 409, message: session.error ?? "Failed to start dictation")
             }

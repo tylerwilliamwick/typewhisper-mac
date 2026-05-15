@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import MLX
 import MLXVLM
 import MLXLMCommon
 import HuggingFace
@@ -157,6 +158,7 @@ final class Gemma4Plugin: NSObject, LLMProviderPlugin, LLMTemperatureControllabl
 
     func deactivate() {
         modelContainer = nil
+        Memory.clearCache()
         loadedModelId = nil
         downloadProgress = 0
         modelState = .notLoaded
@@ -395,6 +397,7 @@ final class Gemma4Plugin: NSObject, LLMProviderPlugin, LLMTemperatureControllabl
 
     func unloadModel(clearPersistence: Bool = true) {
         modelContainer = nil
+        Memory.clearCache()
         loadedModelId = nil
         downloadProgress = 0
         modelState = .notLoaded

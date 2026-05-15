@@ -102,12 +102,15 @@ extension PluginManifest {
 }
 
 private enum PluginLoadError: LocalizedError {
+    case activePlugin(pluginName: String)
     case incompatibleHostVersion(pluginName: String, required: String, current: String)
     case failedToCreateBundle(bundleName: String)
     case missingPrincipalClass(className: String, bundleName: String)
 
     var errorDescription: String? {
         switch self {
+        case .activePlugin(let pluginName):
+            return "\(pluginName) is currently in use"
         case .incompatibleHostVersion(let pluginName, let required, let current):
             return "\(pluginName) requires TypeWhisper \(required) or newer (current: \(current))"
         case .failedToCreateBundle(let bundleName):
@@ -484,7 +487,12 @@ final class PluginManager: ObservableObject {
                 logger.warning("Plugin \(manifest.id) already loaded from preferred source, skipping \(url.lastPathComponent)")
                 return
             }
+            let modelManager = ServiceContainer.shared.modelManagerService
+            guard !modelManager.hasActiveAutoUnloadActivity(for: existing.instance) else {
+                throw PluginLoadError.activePlugin(pluginName: existing.manifest.name)
+            }
 
+            modelManager.cancelAutoUnloadState(for: existing.instance)
             if existing.isEnabled {
                 existing.instance.deactivate()
             }
@@ -590,6 +598,14 @@ final class PluginManager: ObservableObject {
     func setPluginEnabled(_ pluginId: String, enabled: Bool) {
         guard let index = loadedPlugins.firstIndex(where: { $0.manifest.id == pluginId }) else { return }
 
+        if !enabled {
+            let plugin = loadedPlugins[index]
+            if ServiceContainer.shared.modelManagerService.hasActiveAutoUnloadActivity(for: plugin.instance) {
+                logger.warning("Refusing to disable active plugin: \(pluginId, privacy: .public)")
+                return
+            }
+        }
+
         UserDefaults.standard.set(enabled, forKey: "plugin.\(pluginId).enabled")
 
         if enabled {
@@ -620,6 +636,7 @@ final class PluginManager: ObservableObject {
             }
 
             let plugin = loadedPlugins[index]
+            ServiceContainer.shared.modelManagerService.cancelAutoUnloadState(for: plugin.instance)
             if plugin.isRuntimeLoaded {
                 plugin.instance.deactivate()
                 plugin.bundle.unload()
@@ -649,9 +666,16 @@ final class PluginManager: ObservableObject {
 
     // MARK: - Dynamic Plugin Management
 
-    func unloadPlugin(_ pluginId: String) {
-        guard let index = loadedPlugins.firstIndex(where: { $0.manifest.id == pluginId }) else { return }
+    @discardableResult
+    func unloadPlugin(_ pluginId: String) -> Bool {
+        guard let index = loadedPlugins.firstIndex(where: { $0.manifest.id == pluginId }) else { return true }
         let plugin = loadedPlugins[index]
+        let modelManager = ServiceContainer.shared.modelManagerService
+        if modelManager.hasActiveAutoUnloadActivity(for: plugin.instance) {
+            logger.warning("Refusing to unload active plugin: \(pluginId, privacy: .public)")
+            return false
+        }
+        modelManager.cancelAutoUnloadState(for: plugin.instance)
         if plugin.isEnabled && plugin.isRuntimeLoaded {
             plugin.instance.deactivate()
         }
@@ -660,6 +684,7 @@ final class PluginManager: ObservableObject {
         }
         loadedPlugins.remove(at: index)
         logger.info("Unloaded plugin: \(pluginId)")
+        return true
     }
 
     func bundleURL(for pluginId: String) -> URL? {

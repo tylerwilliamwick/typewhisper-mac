@@ -63,13 +63,13 @@ final class WatchFolderViewModel: ObservableObject {
     }
 
     var availableEngines: [TranscriptionEnginePlugin] {
-        PluginManager.shared.transcriptionEngines
+        PluginManager.shared?.transcriptionEngines ?? []
     }
 
     var resolvedEngine: TranscriptionEnginePlugin? {
         let engineId = selectedEngine ?? modelManager.selectedProviderId
         guard let engineId else { return nil }
-        return PluginManager.shared.transcriptionEngine(for: engineId)
+        return PluginManager.shared?.transcriptionEngine(for: engineId)
     }
 
     var selectedEngineSupportedLanguages: [String] {

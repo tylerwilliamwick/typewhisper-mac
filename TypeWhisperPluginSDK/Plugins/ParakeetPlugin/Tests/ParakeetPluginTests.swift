@@ -22,6 +22,28 @@ final class ParakeetPluginTests: XCTestCase {
         return plugin
     }
 
+    private func makeTemporaryDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ParakeetPluginTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    private func writeV3ModelFiles(at directory: URL) throws {
+        let names = [
+            "Preprocessor.mlmodelc",
+            "Encoder.mlmodelc",
+            "Decoder.mlmodelc",
+            "JointDecisionv3.mlmodelc",
+            "parakeet_vocab.json",
+        ]
+        for name in names {
+            let url = directory.appendingPathComponent(name, isDirectory: name.hasSuffix(".mlmodelc"))
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: url.appendingPathComponent("payload"))
+        }
+    }
+
     func testActivationPromotesPersistedLoadedModelToSelectedModelWhenSelectionMissing() throws {
         let host = try PluginTestHostServices(defaults: [
             "loadedModel": "parakeet-tdt-0.6b-v3",
@@ -63,6 +85,126 @@ final class ParakeetPluginTests: XCTestCase {
 
         XCTAssertFalse(plugin.isConfigured)
         XCTAssertEqual(plugin.selectedModelId, "parakeet-tdt-0.6b-v3")
+    }
+
+    func testModelDataMigrationCopiesLegacyPluginCacheToSharedFluidAudioCache() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let pluginDataDirectory = root
+            .appendingPathComponent("TypeWhisper-Dev", isDirectory: true)
+            .appendingPathComponent("PluginData", isDirectory: true)
+            .appendingPathComponent("com.typewhisper.parakeet", isDirectory: true)
+        let legacyDirectory = pluginDataDirectory
+            .appendingPathComponent("models", isDirectory: true)
+            .appendingPathComponent("parakeet-tdt-0.6b-v3", isDirectory: true)
+        let destinationDirectory = root
+            .appendingPathComponent("FluidAudio", isDirectory: true)
+            .appendingPathComponent("Models", isDirectory: true)
+            .appendingPathComponent("parakeet-tdt-0.6b-v3", isDirectory: true)
+        try writeV3ModelFiles(at: legacyDirectory)
+
+        let migrated = ParakeetPlugin.ParakeetModelDataMigration.migrateIfNeeded(
+            version: .v3,
+            pluginDataDirectory: pluginDataDirectory,
+            destinationDirectory: destinationDirectory
+        )
+
+        XCTAssertTrue(migrated)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: destinationDirectory.appendingPathComponent("JointDecisionv3.mlmodelc").path
+        ))
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: legacyDirectory.appendingPathComponent("JointDecisionv3.mlmodelc").path
+        ))
+    }
+
+    func testModelDataMigrationDoesNotOverwriteExistingSharedCache() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let pluginDataDirectory = root
+            .appendingPathComponent("TypeWhisper-Dev", isDirectory: true)
+            .appendingPathComponent("PluginData", isDirectory: true)
+            .appendingPathComponent("com.typewhisper.parakeet", isDirectory: true)
+        let legacyDirectory = pluginDataDirectory
+            .appendingPathComponent("models", isDirectory: true)
+            .appendingPathComponent("parakeet-tdt-0.6b-v3", isDirectory: true)
+        let destinationDirectory = root
+            .appendingPathComponent("FluidAudio", isDirectory: true)
+            .appendingPathComponent("Models", isDirectory: true)
+            .appendingPathComponent("parakeet-tdt-0.6b-v3", isDirectory: true)
+        try writeV3ModelFiles(at: legacyDirectory)
+        try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+        let marker = destinationDirectory.appendingPathComponent("marker")
+        try Data("keep".utf8).write(to: marker)
+
+        let migrated = ParakeetPlugin.ParakeetModelDataMigration.migrateIfNeeded(
+            version: .v3,
+            pluginDataDirectory: pluginDataDirectory,
+            destinationDirectory: destinationDirectory
+        )
+
+        XCTAssertFalse(migrated)
+        XCTAssertEqual(try String(contentsOf: marker), "keep")
+    }
+
+    func testModelCacheOverrideUsesIsolatedFluidAudioRoot() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let overrideRoot = root.appendingPathComponent("isolated-fluid-audio", isDirectory: true)
+        let key = ParakeetPlugin.modelCacheRootEnvironmentKey
+        let original = getenv(key).map { String(cString: $0) }
+        setenv(key, overrideRoot.path, 1)
+        defer {
+            if let original {
+                setenv(key, original, 1)
+            } else {
+                unsetenv(key)
+            }
+        }
+
+        XCTAssertEqual(
+            ParakeetPlugin.asrCacheDirectory(for: .v3),
+            overrideRoot.appendingPathComponent("parakeet-tdt-0.6b-v3", isDirectory: true)
+        )
+        XCTAssertEqual(
+            ParakeetPlugin.ctcCacheDirectory(for: .ctc110m),
+            overrideRoot.appendingPathComponent("parakeet-ctc-110m-coreml", isDirectory: true)
+        )
+    }
+
+    func testModelDataMigrationCopiesSiblingProductionCacheToDevSharedCache() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let devPluginDataDirectory = root
+            .appendingPathComponent("TypeWhisper-Dev", isDirectory: true)
+            .appendingPathComponent("PluginData", isDirectory: true)
+            .appendingPathComponent("com.typewhisper.parakeet", isDirectory: true)
+        let productionLegacyDirectory = root
+            .appendingPathComponent("TypeWhisper", isDirectory: true)
+            .appendingPathComponent("PluginData", isDirectory: true)
+            .appendingPathComponent("com.typewhisper.parakeet", isDirectory: true)
+            .appendingPathComponent("models", isDirectory: true)
+            .appendingPathComponent("parakeet-tdt-0.6b-v3", isDirectory: true)
+        let destinationDirectory = root
+            .appendingPathComponent("FluidAudio", isDirectory: true)
+            .appendingPathComponent("Models", isDirectory: true)
+            .appendingPathComponent("parakeet-tdt-0.6b-v3", isDirectory: true)
+        try writeV3ModelFiles(at: productionLegacyDirectory)
+
+        let migrated = ParakeetPlugin.ParakeetModelDataMigration.migrateIfNeeded(
+            version: .v3,
+            pluginDataDirectory: devPluginDataDirectory,
+            destinationDirectory: destinationDirectory
+        )
+
+        XCTAssertTrue(migrated)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: destinationDirectory.appendingPathComponent("JointDecisionv3.mlmodelc").path
+        ))
     }
 
     func testUnloadWithoutClearingPersistenceKeepsSelectedAndLoadedModelMarkers() throws {
