@@ -76,6 +76,39 @@ if CommandLine.arguments.contains("--request-accessibility-permission") {
     exit(trusted ? 0 : 2)
 }
 
+if let insertIndex = CommandLine.arguments.firstIndex(of: "--smoke-accessibility-insert") {
+    let valueIndex = insertIndex + 1
+    guard valueIndex < CommandLine.arguments.count else {
+        fputs("--smoke-accessibility-insert requires text.\n", stderr)
+        exit(64)
+    }
+
+    let text = CommandLine.arguments[valueIndex]
+    let deadline = Date().addingTimeInterval(10)
+    var exitCode: Int32?
+
+    Task { @MainActor in
+        do {
+            _ = try await TextInsertionService().insertText(text, preserveClipboard: true)
+            print("accessibility_insert=ok")
+            exitCode = 0
+        } catch {
+            fputs("accessibility_insert=failed: \(error.localizedDescription)\n", stderr)
+            exitCode = 2
+        }
+    }
+
+    while exitCode == nil && Date() < deadline {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+    }
+
+    guard let exitCode else {
+        fputs("accessibility_insert=failed: timed out\n", stderr)
+        exit(124)
+    }
+    exit(exitCode)
+}
+
 if CommandLine.arguments.contains("--request-microphone-permission") {
     let permission = AVAudioApplication.shared.recordPermission
     if permission == .granted {
